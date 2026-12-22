@@ -1,0 +1,9 @@
+{
+  "title": {"en": "El Halluf 1942: Shermans in the desert", "ru": "Эль-Халлуф 1942: «Шерманы» в пустыне"},
+  "description": {"en": "Shermans, Grants and Stuarts against Pz.Kpfw. III and IV. Best played in an M4 Sherman.", "ru": "«Шерманы», «Гранты» и «Стюарты» против Pz.Kpfw. III и IV. Лучше всего на M4 Sherman."},
+  "map": "29_el_hallouf",
+  "gameplay": "ctf",
+  "reward_factor": 1.3,
+  "allies": ["usa:M4_Sherman", "usa:M4_Sherman", "usa:M4_Sherman", "usa:M4_Sherman", "usa:M3_Grant", "usa:M3_Grant", "usa:M3_Grant", "usa:M3_Stuart", "usa:M3_Stuart"],
+  "enemies": ["germany:PzIV", "germany:PzIV", "germany:PzIV", "germany:PzIV", "germany:PzIII", "germany:PzIII", "germany:PzIII", "germany:PzIII", "germany:Pz38t", "germany:Pz38t"]
+}

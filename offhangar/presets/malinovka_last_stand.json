@@ -1,0 +1,9 @@
+{
+  "title": {"en": "Malinovka: one tank against fifteen MS-1", "ru": "Малиновка: один танк против пятнадцати МС-1"},
+  "description": {"en": "You are alone against fifteen MS-1. Take a Maus.", "ru": "Вы один против пятнадцати МС-1. Берите «Маус»."},
+  "map": "02_malinovka",
+  "gameplay": "ctf",
+  "reward_factor": 1.0,
+  "allies": [],
+  "enemies": ["ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1", "ussr:MS-1"]
+}

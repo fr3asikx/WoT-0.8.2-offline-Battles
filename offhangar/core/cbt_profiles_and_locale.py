@@ -174,7 +174,7 @@ CBT_STRINGS = {
 		'login_err_bad_nick': u'Псевдоним должен содержать от 3 до 24 символов (буквы, цифры или символ _).',
 		'login_err_empty_pwd': u'Введите пароль для создания или разблокировки зашифрованного профиля игрока!',
 		'login_err_wrong_pwd': u'Неверный пароль для профиля «%(nick)s»! Введите пароль, указанный при создании профиля, или выберите другой псевдоним.',
-		'profile_created_toast': u'Создан и зашифрован новый профиль игрока <b>%(nick)s</b> (LAN ID: %(dbid)d).',
+		'profile_created_toast': u'Создан и зашифрован новый профиль игрока <b>%(nick)s</b> (ID: %(dbid)d).',
 		'adv_hold': u'%(speaker)s: держись от укрытия, ситуация тяжёлая!',
 		'adv_advance': u'%(speaker)s: можно давить, перевес на нашей стороне!',
 		'adv_cant_pen': u'%(speaker)s: цель слишком бронирована в лоб — обходи с фланга!',
@@ -220,7 +220,7 @@ CBT_STRINGS = {
 		'login_err_bad_nick': u'Nickname must be 3 to 24 characters long (letters, digits, or underscore _).',
 		'login_err_empty_pwd': u'Please enter a password to create or unlock your encrypted player profile!',
 		'login_err_wrong_pwd': u'Incorrect password for profile "%(nick)s"! Please enter the password used when creating this profile, or choose another nickname.',
-		'profile_created_toast': u'Created and encrypted new player profile <b>%(nick)s</b> (LAN ID: %(dbid)d).',
+		'profile_created_toast': u'Created and encrypted new player profile <b>%(nick)s</b> (ID: %(dbid)d).',
 		'adv_hold': u'%(speaker)s: hold cover, local force balance is unfavourable!',
 		'adv_advance': u'%(speaker)s: push forward, we have the advantage on this flank!',
 		'adv_cant_pen': u'%(speaker)s: target front armor is too thick — flank around!',
@@ -515,7 +515,7 @@ def authenticate_or_create_profile(raw_user, raw_password, remember_pwd=False):
 				payload = {
 					'nickname': str(existing_meta.get('nickname') or nick),
 					'dbid': saved_dbid,
-					'lan_token': hashlib.sha256('OB20_LAN:' + nick + ':' + base64.b64encode(salt_b)).hexdigest(),
+					'lan_token': hashlib.sha256('OB20_PROF:' + nick + ':' + base64.b64encode(salt_b)).hexdigest(),
 					'created_at': int(existing_meta.get('created_at') or time.time()),
 					'last_login_at': int(time.time()),
 					'login_count': 1,
@@ -561,7 +561,7 @@ def authenticate_or_create_profile(raw_user, raw_password, remember_pwd=False):
 	salt_bytes = hashlib.sha256('%s:%s:%s' % (nick, time.time(), random.random())).digest()[:16]
 	dbid_hash = int(hashlib.sha256('OB20_DBID:' + nick.lower()).hexdigest()[:8], 16)
 	dbid = 10000000 + (dbid_hash % 89000000)
-	lan_token = hashlib.sha256('OB20_LAN:' + nick + ':' + base64.b64encode(salt_bytes)).hexdigest()
+	lan_token = hashlib.sha256('OB20_PROF:' + nick + ':' + base64.b64encode(salt_bytes)).hexdigest()
 
 	payload = {
 		'nickname': nick,

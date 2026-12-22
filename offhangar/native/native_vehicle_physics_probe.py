@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Fail-closed probe for the retail 0.8.2 vehicle physics stack.
 
-Press F6 during a live offline/LAN battle.  One temporary ``OfflineEntity``
+Press F6 during a live offline/NET battle.  One temporary ``OfflineEntity``
 is used at a time while the probe tries four pose-seeding paths:
 
 * retail ``WGVehicleFilter2`` assignment order;

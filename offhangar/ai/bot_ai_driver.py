@@ -67,7 +67,7 @@ def _traffic_position(value):
 
 
 def traffic_identity(entity_id, network_bot_id=None):
-	"""Use the server bot id for LAN-stable traffic right of way."""
+	"""Use the server bot id for NET-stable traffic right of way."""
 	if network_bot_id is not None:
 		try:
 			return int(network_bot_id)
@@ -920,10 +920,24 @@ class LocalDriver(object):
 						contour_side = -1.0 if float(_hl_d) < float(_hr_d) else 1.0
 			except Exception:
 				h0_3d = None
-		for offset in self._CANDIDATE_OFFSETS:
+		_mt_batch_scores = None
+		try:
+			import sys as _drv_sys_mt
+			_mod_mt = _drv_sys_mt.modules.get('gui.mods.offhangar.offline_battle')
+			_mt_c_drv = getattr(_mod_mt, '_OFFH_MT_COORD', None) if _mod_mt is not None else None
+			if _mt_c_drv is not None and hasattr(_mt_c_drv, 'score_headings_batch_fast'):
+				_mt_batch_scores = _mt_c_drv.score_headings_batch_fast(
+					position[0], position[1] if len(position) >= 3 else 0.0, position[2],
+					desired_yaw, lookahead_3d, half_width)
+		except Exception:
+			_mt_batch_scores = None
+		for _cand_idx, offset in enumerate(self._CANDIDATE_OFFSETS):
 			candidate = desired_yaw + offset
 			grid_cost = 0.0
-			if grid_3d is not None and hasattr(grid_3d, 'score_heading_3d'):
+			if _mt_batch_scores is not None:
+				_raw_c = float(_mt_batch_scores[_cand_idx])
+				grid_cost = 50000.0 if _raw_c >= 40000.0 else (_raw_c * 0.45)
+			elif grid_3d is not None and hasattr(grid_3d, 'score_heading_3d'):
 				try:
 					g_sc = grid_3d.score_heading_3d(position, candidate, lookahead_3d, half_width)
 				except TypeError:
@@ -962,6 +976,24 @@ class LocalDriver(object):
 				# the opposite side. The bias is finite, so an exhausted side still
 				# falls back to the other candidate fan.
 				score += 1.25
+			if neighbours:
+				_sin_c = math.sin(float(candidate))
+				_cos_c = math.cos(float(candidate))
+				for _nb_w in neighbours:
+					if isinstance(_nb_w, dict) and _nb_w.get('is_wreck', False):
+						_wp = _nb_w.get('position')
+						if _wp is not None:
+							_wdx = float(_wp[0]) - float(position[0])
+							_wdz = float(_wp[2]) - float(position[2])
+							_wfwd = _wdx * _sin_c + _wdz * _cos_c
+							if 0.0 < _wfwd < 16.5:
+								_wlat = abs(_wdx * _cos_c - _wdz * _sin_c)
+								_w_clr = float(half_width) + float(_nb_w.get('half_width', 1.75) or 1.75) + 1.15
+								if _wlat < _w_clr:
+									if _wfwd < 7.6 and _wlat < (_w_clr - 0.35):
+										score += 50000.0
+									else:
+										score += (16.5 - _wfwd) * (_w_clr - _wlat) * 0.65
 			if separation is not None:
 				# When bodies overlap, separation outranks route alignment; otherwise
 				# two tanks can choose the same narrow opening forever.
@@ -974,7 +1006,7 @@ class LocalDriver(object):
 		_first_terrain_clear = None
 		for cand_score, candidate in candidates:
 			if cand_score >= 40000.0:
-				# Fatal cliff/water/solid impassable hazard heading: NEVER DRIVE HERE!
+				# Fatal cliff/water/solid impassable hazard or point-blank corpse heading: NEVER DRIVE HERE!
 				continue
 			if self._clear(direction_clear, candidate):
 				if _first_terrain_clear is None:
@@ -982,10 +1014,7 @@ class LocalDriver(object):
 				if self._prediction_clear(position, candidate, speed, velocity,
 						neighbours, half_length, half_width, rollout_Window=_is_rollout):
 					return candidate
-		# [FIX v12.0] Eliminate close-range twitching ("ёрзали на месте") without ramming point-blank tanks:
-		# If terrain (self._clear) is open and only medium-range OBB prediction (> 7.5m) blocked all candidates,
-		# steer along _first_terrain_clear instead of triggering reverse_turn. If another tank is < 7.5m dead ahead,
-		# return None so the bot properly yields/backs off instead of ramming allies!
+		# [FIX v12.0] Eliminate close-range twitching ("ёрзали на месте") without ramming point-blank tanks or corpses:
 		if _first_terrain_clear is not None and neighbours:
 			_close_blk = False
 			_fx = math.sin(float(_first_terrain_clear))
@@ -998,10 +1027,8 @@ class LocalDriver(object):
 					_fwd_p = _ndx * _fx + _ndz * _fz
 					_lat_p = abs(_ndx * _fz - _ndz * _fx)
 					_is_w = isinstance(_nb, dict) and bool(_nb.get('is_wreck', False))
-					# Static corpses are stationary; only consider them blocking if point-blank (<3.2m fwd, <2.2m lat)
-					# so the bot smoothly steers past corpses instead of dropping into reverse_turn!
-					_fwd_lim = 3.2 if _is_w else 6.4
-					_lat_lim = 2.2 if _is_w else 3.3
+					_fwd_lim = 7.6 if _is_w else 6.6
+					_lat_lim = 3.6 if _is_w else 3.3
 					if 0.0 < _fwd_p < _fwd_lim and _lat_p < _lat_lim:
 						_close_blk = True
 						break
@@ -1099,6 +1126,8 @@ class LocalDriver(object):
 		_net_prog = _distance((position[0], 0.0, position[2]), (_p_anc[0], 0.0, _p_anc[1]))
 		_prog_req = 0.40 if _is_uphill else 1.15
 		_stall_lim = 4.20 if _is_uphill else 1.15
+		if _net_prog >= 2.2:
+			state['uphill_stalls'] = 0
 		if _net_prog >= _prog_req or state.get('clock', 0.0) <= 1.0:
 			state['progress_anchor'] = (float(position[0]), float(position[2]))
 			state['progress_anchor_clock'] = float(state.get('clock', 0.0) or 0.0)
@@ -1128,18 +1157,17 @@ class LocalDriver(object):
 		else:
 			if state['stuck_time'] >= threshold and state['clock'] >= _rec_cd:
 				if _is_uphill:
-					# On an uphill climb, NEVER ban desired_yaw and NEVER reverse 2.1s down the mountain!
-					# Only ban the exact stalled hull yaw for 3.0s so _choose_yaw picks a diagonal tacking ray!
-					state['failed_yaws'][self._yaw_key(float(yaw))] = state['clock'] + 3.0
-					state['steering_yaw'] = None
-					state['plan_age'] = 999.0
+					# When grinding uphill on a valid ramp/road, NEVER ban desired_yaw or turn 180 deg downhill!
+					# Only if physically wedged on an obstacle (not _clear(yaw)), perform a brief 0.9s un-wedge without banning the uphill cone.
 					state['stuck_time'] = 0.0
 					state['progress_anchor'] = (float(position[0]), float(position[2]))
 					state['progress_anchor_clock'] = float(state.get('clock', 0.0) or 0.0)
-					state['recovery_cooldown_until'] = state['clock'] + 2.5
-					# Only enter reverse recovery if the forward/diagonal rays are physically blocked by a wall/rock
-					if not (self._clear(direction_clear, desired_yaw + 0.44) or self._clear(direction_clear, desired_yaw - 0.44)):
-						state['recovery_time'] = 0.85
+					state['recovery_cooldown_until'] = state['clock'] + 2.8
+					if not self._clear(direction_clear, float(yaw)):
+						state['failed_yaws'][self._yaw_key(float(yaw))] = state['clock'] + 3.0
+						state['steering_yaw'] = None
+						state['plan_age'] = 999.0
+						state['recovery_time'] = 0.95
 				else:
 					_ban_ttl = max(8.0, float(self.failure_ttl) * 2.0)
 					for _b_yw in (state.get('last_clear_yaw'), desired_yaw, float(yaw), float(yaw) - 0.28, float(yaw) + 0.28):
@@ -1227,31 +1255,48 @@ class LocalDriver(object):
 		# while front armour is facing the enemy; cover 1.4m..36.0m with hysteresis (0.60..0.85 rad)
 		# so tanks never enter the 1.4m..4.0m forward-steering vs reverse-throttle oscillation zone!
 		_was_tac_rev = (state.get('last_mode') == 'tactical_reverse')
-		# Only reverse into cover when the cover point is genuinely BEHIND the hull (>= 125..138 deg from nose)
-		# and within 16m so tanks NEVER spin their rear ('жопой') toward a forward/side point or reverse 50m!
-		_tac_rev_ang = 2.05 if _was_tac_rev else 2.25
-		if (allow_tactical_reverse and 1.4 < target_distance <= 36.0 and
+		# v13.2 Zero-Rear-Exposure Tactical Reverse:
+		# Whenever allow_tactical_reverse is active (enemy in front/combat) and the target point lies behind
+		# the front hemisphere (>= 76..85 deg from nose, up to 65m), ALWAYS back up with front armor facing
+		# the enemy and NEVER spin 180 deg to drive forward away from the enemy!
+		_tac_rev_ang = 0.82 if _was_tac_rev else 0.98
+		if (allow_tactical_reverse and 1.2 < target_distance <= 135.0 and
 				abs(_angle_delta(desired_yaw, yaw)) >= _tac_rev_ang):
 			rev_dir = desired_yaw
 			if not (self._clear(direction_clear, rev_dir) and
 					self._prediction_clear(position, rev_dir, speed, velocity,
 						neighbours, own_half_length, own_half_width)):
-				# Try straight-back or slight angled reverse before ever turning our back
+				# Try straight-back or angled reverse rays before halting
 				rev_dir = None
-				for _r_off in (0.0, 0.35, -0.35, 0.65, -0.65, 0.95, -0.95):
+				for _r_off in (0.0, 0.25, -0.25, 0.50, -0.50, 0.80, -0.80, 1.10, -1.10, 1.40, -1.40):
 					_cand_r = _angle_delta(float(yaw) + math.pi + _r_off, 0.0)
-					if abs(_angle_delta(_cand_r, desired_yaw)) <= 1.45 and self._clear(direction_clear, _cand_r):
+					if abs(_angle_delta(_cand_r, desired_yaw)) <= 1.65 and self._clear(direction_clear, _cand_r):
 						rev_dir = _cand_r
 						break
 			if rev_dir is not None:
 				front_yaw = _angle_delta(rev_dir + math.pi, 0.0)
 				rev_turn = -steering_turn(front_yaw, yaw)
 				return {
-					'throttle': -0.85 if target_distance > 5.5 else -0.52,
+					'throttle': -0.88 if target_distance > 5.0 else -0.55,
 					'turn': rev_turn,
 					'target_yaw': front_yaw,
 					'recovery_mode': 'tactical_reverse',
 				}
+			# Rear is blocked by a wall/wreck while in combat retreat: hold frontal armor toward enemy instead of turning 180 deg!
+			return {
+				'throttle': 0.0,
+				'turn': 0.0,
+				'target_yaw': float(yaw),
+				'recovery_mode': 'arrived',
+			}
+		if allow_tactical_reverse and abs(_angle_delta(desired_yaw, yaw)) >= 1.65:
+			# Strict Anti-Rear-Exposure lock: NEVER pivot 180 deg into enemy during combat withdrawal!
+			return {
+				'throttle': -0.85,
+				'turn': 0.0,
+				'target_yaw': float(yaw),
+				'recovery_mode': 'tactical_reverse',
+			}
 		chosen_yaw = None
 		old_yaw = state.get('steering_yaw')
 		# Keep a recently selected steering direction for 750 ms (or 1.4s while pivoting) so the tank
@@ -1270,7 +1315,7 @@ class LocalDriver(object):
 				self._prediction_clear(position, old_yaw, speed, velocity,
 					neighbours, own_half_length, own_half_width)):
 			chosen_yaw = old_yaw
-		_climb_contour = bool(_climb_grade_est >= 0.105 and abs(float(speed)) < 2.65 and state.get('clock', 0.0) > 1.5)
+		_climb_contour = False
 		if chosen_yaw is None:
 			chosen_yaw = self._choose_yaw(
 				state, desired_yaw, position, speed, velocity, neighbours,

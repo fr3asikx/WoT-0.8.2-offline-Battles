@@ -206,6 +206,8 @@ def load_graph(map_name):
 	short_name = _short_map_name(map_name)
 	if not short_name:
 		return None
+	if short_name in _GRAPH_MEM_CACHE:
+		return _GRAPH_MEM_CACHE[short_name]
 	directory = os.path.join(mod_dir(), 'navgraphs')
 	entry = _manifest_entry(directory, short_name)
 	path = os.path.join(directory, short_name + '.json')
@@ -230,6 +232,9 @@ def load_graph(map_name):
 			validated['mesh3d'] = mesh3d
 	except Exception:
 		pass
+	if len(_GRAPH_MEM_CACHE) >= 2:
+		_GRAPH_MEM_CACHE.clear()
+	_GRAPH_MEM_CACHE[short_name] = validated
 	return validated
 
 

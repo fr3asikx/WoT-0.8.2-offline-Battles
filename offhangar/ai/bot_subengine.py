@@ -54,6 +54,7 @@ class SpatialOBBGrid(object):
         self.solid_grid = {}
         self.whisker_grid = {}
         self.solid_obbs = []  # (cx, cz, hw, hl, cos_yaw, sin_yaw, rad, minY_pad, maxY_pad)
+        self.dynamic_wreck_obbs = []  # [(cx, cz, hw, hl, cos_yaw, sin_yaw, rad, minY_pad, maxY_pad, None), ...]
         self.all_obbs = []
         self.bounds = [-500.0, -500.0, 500.0, 500.0]
         self.nav_ox = -500.0
@@ -85,20 +86,20 @@ class SpatialOBBGrid(object):
         inv_cs = self.inv_cell
         for item in self.all_obbs:
             if len(item) >= 5:
-                is_destr = int(item[7]) if len(item) >= 8 else 0
-                if is_destr:
+                fl_cls = int(item[7]) if len(item) >= 8 else 0
+                # Class 0 (Indestructible building/rock) and Class 3 (Impassable destructible/heavy: wagons, dragon teeth, heavy foundations) block hulls!
+                # Class 1 (Passable destructible: wooden houses, sheds, fences, cars) and Class 2 (Climbable rubble hills/ramps/bridges) do NOT block hulls!
+                if fl_cls in (1, 2):
                     continue
                 x, z, hw, hl, yaw = float(item[0]), float(item[1]), float(item[2]), float(item[3]), float(item[4])
                 minY = float(item[5]) if len(item) >= 6 else -100.0
                 maxY = float(item[6]) if len(item) >= 7 else 100.0
                 rad = math.hypot(hw, hl)
-                # BigWorld yaw convention: forward (+Z) is (sin(yaw), cos(yaw)), right (+X) is (cos(yaw), -sin(yaw)).
-                # Local projection: lx = dx * cos(yaw) - dz * sin(yaw), lz = dx * sin(yaw) + dz * cos(yaw).
                 c = math.cos(yaw)
                 s = math.sin(yaw)
+                h_grid = tuple(item[8]) if (len(item) >= 9 and isinstance(item[8], (list, tuple)) and len(item[8]) in (9, 25)) else None
                 idx = len(self.solid_obbs)
-                # Pad vertical bounds by +-1.35m so low obstacles (dragon's teeth, boulders, bunkers) on sloped ground never slip under/over hull rays
-                self.solid_obbs.append((x, z, hw, hl, c, s, rad, minY - 1.35, maxY + 1.35))
+                self.solid_obbs.append((x, z, hw, hl, c, s, rad, minY - 0.55, maxY + 0.55, h_grid))
                 min_cx = int(math.floor((x - rad - 1.0) * inv_cs))
                 max_cx = int(math.floor((x + rad + 1.0) * inv_cs))
                 min_cz = int(math.floor((z - rad - 1.0) * inv_cs))
@@ -243,7 +244,35 @@ class SpatialOBBGrid(object):
                         # If cell is a valid drivable road/bridge/underpass in navgraph, ignore overhead bridge/archway roofs (mh - gy > 1.8m)!
                         if abs(mh - gy) <= 1.8:
                             sy = mh
+                        if (mfl & 4) != 0 and (mfl & 26) == 0:
+                            fatal = False
         return gy, sy, fatal
+
+    def is_point_climbable_3d(self, wx, wz, ref_y=None):
+        """Return True if (wx, wz) is a verified passable 3D cell or climbable rubble hill ('разрушенная горочка')
+        and NOT a blocked solid building or railway wagon in nav_valid."""
+        if self.nav_w > 0 and self.nav_valid:
+            cx = int(math.floor((wx - self.nav_ox) * self.nav_inv_cs + 0.5))
+            cz = int(math.floor((wz - self.nav_oz) * self.nav_inv_cs + 0.5))
+            if not (0 <= cx < self.nav_w and 0 <= cz < self.nav_h):
+                return False
+            idx = cz * self.nav_w + cx
+            if not self.nav_valid[idx]:
+                return False
+            if ref_y is not None and self.nav_heights_mm and self.nav_heights_mm[idx] is not None:
+                gy = float(self.nav_heights_mm[idx]) * 0.001
+                if abs(gy - float(ref_y)) > 2.15:
+                    return False
+            if self.mesh3d_w > 0 and self.mesh3d_flags:
+                mx = int((wx - self.mesh3d_ox) * self.mesh3d_inv_step)
+                mz = int((wz - self.mesh3d_oz) * self.mesh3d_inv_step)
+                if 0 <= mx < self.mesh3d_w and 0 <= mz < self.mesh3d_h:
+                    midx = mz * self.mesh3d_w + mx
+                    mfl = int(self.mesh3d_flags[midx])
+                    if (mfl & 4) != 0 and (mfl & 2) == 0:
+                        return True
+            return False
+        return False
 
     def cast_hazard_ray(self, rx, rz, rdx, rdz, max_d):
         if not self.nav_hazards or not self.nav_valid or self.nav_w <= 0:
@@ -270,23 +299,29 @@ class SpatialOBBGrid(object):
         return max_d, None
 
     def local_solid_obbs(self, rx, ry, rz):
-        """Return solid building/rock/fortification OBBs within 14.5m of (rx, rz) that overlap hull height + slope."""
+        """Return solid building/rock/fortification/wreck OBBs within 14.5m of (rx, rz) that overlap hull height + slope."""
         indices = self.whisker_grid.get((int(math.floor(rx * self.inv_cell)), int(math.floor(rz * self.inv_cell))))
-        if not indices:
-            return ()
         obbs = self.solid_obbs
         hy = ry + 0.9
         res = []
-        for idx in indices:
-            o = obbs[idx]
-            # Allow +-3.2m vertical window around hull height so obstacles on steep uphill/downhill slopes are included
-            if (hy + 3.2) < o[7] or (hy - 3.2) > o[8]:
-                continue
-            dx = rx - o[0]
-            dz = rz - o[1]
-            lim = o[6] + 14.5
-            if dx * dx + dz * dz <= lim * lim:
-                res.append(o)
+        if indices:
+            for idx in indices:
+                o = obbs[idx]
+                if (hy + 1.85) < o[7] or (hy - 1.85) > o[8]:
+                    continue
+                dx = rx - o[0]
+                dz = rz - o[1]
+                lim = o[6] + 14.5
+                if dx * dx + dz * dz <= lim * lim:
+                    res.append(o)
+        if self.dynamic_wreck_obbs:
+            for w_obb in self.dynamic_wreck_obbs:
+                if (hy + 2.2) < w_obb[7] or (hy - 2.2) > w_obb[8]:
+                    continue
+                dx = rx - w_obb[0]
+                dz = rz - w_obb[1]
+                if dx * dx + dz * dz <= 361.0:
+                    res.append(w_obb)
         return res
 
     def _test_obb_list(self, indices, checked, rx, rz, rdx, rdz, best_d, ry, rdy):
@@ -297,7 +332,7 @@ class SpatialOBBGrid(object):
                 if idx in checked:
                     continue
                 checked.add(idx)
-            cx_o, cz_o, hw, hl, c, s, rad, minY_pad, maxY_pad = obbs[idx]
+            cx_o, cz_o, hw, hl, c, s, rad, minY_pad, maxY_pad, h9 = obbs[idx]
             dx = rx - cx_o
             dz = rz - cz_o
             proj = -(dx * rdx + dz * rdz)
@@ -333,12 +368,30 @@ class SpatialOBBGrid(object):
             tmin = t1x if t1x > t1z else t1z
             tmax = t2x if t2x < t2z else t2z
             if tmin <= tmax and tmax >= 0.0 and 0.0 <= tmin < best_d:
+                hx_hit = rx + rdx * tmin
+                hz_hit = rz + rdz * tmin
                 if ry is not None:
                     hit_y = ry + rdy * tmin
                     if hit_y < minY_pad or hit_y > maxY_pad:
                         continue
+                    if h9 is not None:
+                        hlx = lx + ldx * tmin
+                        hlz = lz + ldz * tmin
+                        if len(h9) == 25:
+                            ux5 = max(0, min(4, int((hlx / max(0.1, hw) + 1.0) * 2.5)))
+                            uz5 = max(0, min(4, int((hlz / max(0.1, hl) + 1.0) * 2.5)))
+                            loc_max_y = (minY_pad + 0.55) + float(h9[uz5 * 5 + ux5]) * 0.1 + 0.35
+                        else:
+                            ix9 = 0 if hlx < -hw * 0.33 else (2 if hlx > hw * 0.33 else 1)
+                            iz9 = 0 if hlz < -hl * 0.33 else (2 if hlz > hl * 0.33 else 1)
+                            loc_max_y = (minY_pad + 0.55) + float(h9[iz9 * 3 + ix9]) * 0.1 + 0.45
+                        if hit_y > loc_max_y:
+                            continue
+                    # For hull drive rays (ry - ground ~ 0.9m), if the hit point is a climbable rubble ramp (HULL_DOWN_3D), do not block!
+                    if self.is_point_climbable_3d(hx_hit, hz_hit, hit_y - 0.90):
+                        continue
                 best_d = tmin
-                hit_pt = (round(rx + rdx * tmin, 2), round(rz + rdz * tmin, 2))
+                hit_pt = (round(hx_hit, 2), round(hz_hit, 2))
         return best_d, hit_pt
 
     def raycast(self, rx, rz, rdx, rdz, max_d, ry=None, rdy=0.0, solid_only=True):
@@ -418,20 +471,155 @@ def set_active_map(raw_map_name):
     bounds = entry.get('bounds', [-500.0, -500.0, 500.0, 500.0]) if entry else [-500.0, -500.0, 500.0, 500.0]
     obbs = entry.get('obbs', []) if entry else []
     _SPATIAL_GRID.set_geometry(bounds, obbs)
+    _loaded_graph = None
     try:
         from gui.mods.offhangar.ai import prebaked_navigation as _pbn
-        _SPATIAL_GRID.set_navgraph(_pbn.load_graph(short_name))
+        _loaded_graph = _pbn.load_graph(short_name)
+        _SPATIAL_GRID.set_navgraph(_loaded_graph)
     except Exception:
         _SPATIAL_GRID.set_navgraph(None)
     _CURRENT_MAP_NAME = short_name
+    _RADAR_MAP_JSON = b'{"map": "Standby", "bounds": [-500, -500, 500, 500], "buildings": []}'
     _LOS_CACHE.clear()
     _BYPASS_MEMORY.clear()
     _WHISKER_STATIC_CACHE.clear()
+
+
+def _ensure_radar_map_json():
+    global _RADAR_MAP_JSON
+    short_name = _CURRENT_MAP_NAME or '04_himmelsdorf'
+    if _RADAR_MAP_JSON and b'"Standby"' not in _RADAR_MAP_JSON:
+        return _RADAR_MAP_JSON
+    db = _load_maps_database()
+    entry = db.get(short_name) or {}
+    bounds = entry.get('bounds', [-500.0, -500.0, 500.0, 500.0])
+    obbs = entry.get('obbs', [])
+    from gui.mods.offhangar.ai import prebaked_navigation as _pbn
+    _loaded_graph = _pbn.load_graph(short_name)
     try:
+        terrain_payload = None
+        rubble_pts = []
+        pockets_out = []
+        routes_out = []
+        if _SPATIAL_GRID.nav_w > 0 and _SPATIAL_GRID.nav_h > 0 and _SPATIAL_GRID.nav_heights_mm:
+            nw = _SPATIAL_GRID.nav_w
+            nh = _SPATIAL_GRID.nav_h
+            ncs = _SPATIAL_GRID.nav_cs
+            nox = _SPATIAL_GRID.nav_ox
+            noz = _SPATIAL_GRID.nav_oz
+            nhm = _SPATIAL_GRID.nav_heights_mm
+            nhz = _SPATIAL_GRID.nav_hazards
+            nval = _SPATIAL_GRID.nav_valid
+            # Export 8.0m 3D point-vision grid (tw x th) with exact height (decimeters) and bot vision state:
+            # 0=solid_obstacle, 1=passable_flat, 2=climbable_slope, 3=rubble_hill_3d, 4=water, 5=cliff
+            step_c = 2
+            tw = (nw + step_c - 1) // step_c
+            th = (nh + step_c - 1) // step_c
+            t_heights = []
+            t_flags = []
+            for gz in range(0, nh, step_c):
+                row_idx = gz * nw
+                wz = noz + gz * ncs
+                for gx in range(0, nw, step_c):
+                    idx = row_idx + gx
+                    wx = nox + gx * ncs
+                    hm_v = nhm[idx]
+                    y_m = float(hm_v) * 0.001 if (hm_v is not None and hm_v > -300000) else 0.0
+                    hz_v = int(nhz[idx]) if nhz else 0
+                    val_v = bool(nval[idx]) if nval else False
+                    fl_code = 1
+                    if (hz_v & 1) != 0:
+                        fl_code = 4
+                    elif (hz_v & 2) != 0:
+                        fl_code = 5
+                    elif not val_v:
+                        fl_code = 0
+                    else:
+                        # Check local slope or 3D rubble flag
+                        if _SPATIAL_GRID.mesh3d_w > 0 and _SPATIAL_GRID.mesh3d_flags:
+                            mx = int((wx - _SPATIAL_GRID.mesh3d_ox) * _SPATIAL_GRID.mesh3d_inv_step)
+                            mz = int((wz - _SPATIAL_GRID.mesh3d_oz) * _SPATIAL_GRID.mesh3d_inv_step)
+                            if 0 <= mx < _SPATIAL_GRID.mesh3d_w and 0 <= mz < _SPATIAL_GRID.mesh3d_h:
+                                mfl = int(_SPATIAL_GRID.mesh3d_flags[mz * _SPATIAL_GRID.mesh3d_w + mx])
+                                if (mfl & 4) != 0:
+                                    fl_code = 3
+                        if fl_code == 1 and gx + 1 < nw and gz + 1 < nh:
+                            hm_r = nhm[idx + 1]
+                            hm_u = nhm[idx + nw]
+                            if hm_r is not None and hm_u is not None:
+                                gr = math.hypot(float(hm_r - (hm_v or 0)) * 0.001, float(hm_u - (hm_v or 0)) * 0.001) / ncs
+                                if gr >= 0.14:
+                                    fl_code = 2
+                    t_heights.append(int(round(y_m * 10.0)))
+                    t_flags.append(fl_code)
+            terrain_payload = {
+                'ox': round(nox, 1),
+                'oz': round(noz, 1),
+                'cs': round(ncs * step_c, 1),
+                'w': tw,
+                'h': th,
+                'heights_dm': t_heights,
+                'flags': t_flags,
+            }
+        # Collect high-resolution 3D climbable rubble hill points ('разрушенная горочка', HULL_DOWN_3D)
+        if _SPATIAL_GRID.mesh3d_w > 0 and _SPATIAL_GRID.mesh3d_flags and _SPATIAL_GRID.mesh3d_heights:
+            mw = _SPATIAL_GRID.mesh3d_w
+            mh_g = _SPATIAL_GRID.mesh3d_h
+            mox = _SPATIAL_GRID.mesh3d_ox
+            moz = _SPATIAL_GRID.mesh3d_oz
+            mst = _SPATIAL_GRID.mesh3d_step
+            mfls = _SPATIAL_GRID.mesh3d_flags
+            mhts = _SPATIAL_GRID.mesh3d_heights
+            for mz in range(0, mh_g, 2):
+                r_off = mz * mw
+                wz = moz + mz * mst
+                for mx in range(0, mw, 2):
+                    mfl = int(mfls[r_off + mx])
+                    if (mfl & 4) != 0 and (mfl & 26) == 0:
+                        rubble_pts.append([round(mox + mx * mst, 1), round(float(mhts[r_off + mx]), 1), round(wz, 1)])
+                        if len(rubble_pts) >= 2200:
+                            break
+                if len(rubble_pts) >= 2200:
+                    break
+        if isinstance(_loaded_graph, dict):
+            raw_pockets = _loaded_graph.get('tactical_pockets') or []
+            for pk in raw_pockets[:650]:
+                if len(pk) >= 9:
+                    _kp = int(pk[8])
+                    _mgh = round(float(pk[9]), 2) if len(pk) >= 10 else 1.2
+                    _mhw = round(float(pk[10]), 2) if len(pk) >= 11 else 4.0
+                    _slh = round(float(pk[11]), 2) if len(pk) >= 12 else 0.0
+                    pockets_out.append([
+                        round(float(pk[0]), 1), round(float(pk[1]), 1), round(float(pk[2]), 1),
+                        _kp,
+                        round(float(pk[3]), 1), round(float(pk[4]), 1), round(float(pk[5]), 1),
+                        _mgh, _mhw, _slh
+                    ])
+            raw_routes = _loaded_graph.get('routes') or {}
+            for tm_k in ('1', '2', 1, 2):
+                r_list = raw_routes.get(tm_k) or []
+                for rt in r_list:
+                    wps = rt.get('waypoints') or []
+                    pts_3d = []
+                    for wp in wps:
+                        if len(wp) >= 2:
+                            wx_r, wz_r = float(wp[0]), float(wp[1])
+                            gy_r, _, _ = _SPATIAL_GRID.sample_elevation_3d(wx_r, wz_r, 0.0)
+                            pts_3d.append([round(wx_r, 1), round(gy_r, 1), round(wz_r, 1)])
+                    if pts_3d:
+                        routes_out.append({
+                            'team': int(tm_k),
+                            'id': str(rt.get('id', 'route')),
+                            'pts': pts_3d,
+                        })
         raw_map_json = json.dumps({
             'map': short_name,
             'bounds': bounds,
             'buildings': obbs,
+            'terrain': terrain_payload,
+            'rubble_pts': rubble_pts,
+            'pockets': pockets_out,
+            'routes': routes_out,
         })
         if isinstance(raw_map_json, _UNICODE_TYPE):
             raw_map_json = raw_map_json.encode('utf-8')
@@ -570,7 +758,7 @@ def fast_heading_obb_blocked(sx, sy, sz, rdx, rdz, max_d=8.0, hull_pad=0.9):
         return False
     hy = sy + 0.90
     pad = float(hull_pad)
-    for cx_o, cz_o, hw, hl, c, s, rad, minY_pad, maxY_pad in local_blds:
+    for cx_o, cz_o, hw, hl, c, s, rad, minY_pad, maxY_pad, _h9 in local_blds:
         if hy < minY_pad or hy > maxY_pad:
             continue
         dx = sx - cx_o
@@ -609,6 +797,18 @@ def fast_heading_obb_blocked(sx, sy, sz, rdx, rdz, max_d=8.0, hull_pad=0.9):
         tmin = t1x if t1x > t1z else t1z
         tmax = t2x if t2x < t2z else t2z
         if tmin <= tmax and tmax >= 0.0 and 0.0 <= tmin < max_d:
+            if _h9 is not None and len(_h9) == 25:
+                hlx = lx + ldx * max(0.0, tmin)
+                hlz = lz + ldz * max(0.0, tmin)
+                ux5 = max(0, min(4, int((hlx / max(0.1, hw) + 1.0) * 2.5)))
+                uz5 = max(0, min(4, int((hlz / max(0.1, hl) + 1.0) * 2.5)))
+                loc_max_y = (minY_pad + 0.55) + float(_h9[uz5 * 5 + ux5]) * 0.1 + 0.35
+                if hy > loc_max_y:
+                    continue
+            hx_hit = sx + rdx * tmin
+            hz_hit = sz + rdz * tmin
+            if _SPATIAL_GRID.is_point_climbable_3d(hx_hit, hz_hit, sy):
+                continue
             return True
     return False
 
@@ -638,7 +838,9 @@ def _cast_static_whisker(rx, rz, rdx, rdz, max_d, local_blds, check_haz=False, y
         if abs(loc_grade) > abs(max_local_grade):
             max_local_grade = loc_grade
         step_relief = sy - gy
-        if is_fatal or step_relief >= 1.25 or loc_grade > 0.43 or loc_grade < -0.38:
+        climb_ok = _SPATIAL_GRID.is_point_climbable_3d(px, pz, prev_y)
+        max_relief = 1.68 if climb_ok else 1.28
+        if (is_fatal and not climb_ok) or step_relief >= max_relief or loc_grade > 0.44 or loc_grade < -0.40:
             if d_ring < best_d:
                 best_d = d_ring
                 hit_pt = (round(px, 2), round(pz, 2))
@@ -660,7 +862,7 @@ def _cast_static_whisker(rx, rz, rdx, rdz, max_d, local_blds, check_haz=False, y
             hit_haz = True
 
     if local_blds:
-        for cx_o, cz_o, hw, hl, c, s, rad, minY_pad, maxY_pad in local_blds:
+        for cx_o, cz_o, hw, hl, c, s, rad, minY_pad, maxY_pad, _h9 in local_blds:
             dx = rx - cx_o
             dz = rz - cz_o
             proj = -(dx * rdx + dz * rdz)
@@ -698,8 +900,12 @@ def _cast_static_whisker(rx, rz, rdx, rdz, max_d, local_blds, check_haz=False, y
                 ray_hy = y0 + 0.90 + slope_grade * tmin
                 if ray_hy < minY_pad or ray_hy > maxY_pad:
                     continue
+                hx_hit = rx + rdx * tmin
+                hz_hit = rz + rdz * tmin
+                if _SPATIAL_GRID.is_point_climbable_3d(hx_hit, hz_hit, ray_hy - 0.90):
+                    continue
                 best_d = tmin
-                hit_pt = (round(rx + rdx * tmin, 2), round(rz + rdz * tmin, 2))
+                hit_pt = (round(hx_hit, 2), round(hz_hit, 2))
                 hit_haz = False
 
     return best_d, hit_pt, hit_haz, slope_grade, max_local_grade, delta_y
@@ -775,24 +981,35 @@ def tick_battle_subengine(mock_vehicles, player_vehicle_id, map_name):
     """
     global _LAST_TICK_TIME, _RADAR_STATE_JSON, _LAST_RADAR_JSON_TIME, _SUB_TICK_COUNTER
     now = time.time()
-    _SUB_TICK_COUNTER += 1
     if map_name:
         set_active_map(map_name)
+    if (now - _LAST_TICK_TIME) < 0.22:
+        return
+    _LAST_TICK_TIME = now
+    _SUB_TICK_COUNTER += 1
 
     items = list(mock_vehicles.iteritems() if hasattr(mock_vehicles, 'iteritems') else mock_vehicles.items())
     poses = {}
     veh_obbs = []
+    wreck_obbs_3d = []
     for vid, v in items:
         pos = getattr(v, 'position', None)
         if pos is None:
             continue
         px, py, pz = float(pos.x), float(pos.y), float(pos.z)
         is_alive = bool(getattr(v, 'isAlive', True) and (getattr(v, 'health', 0) or 0) > 0)
+        vyaw = float(getattr(v, 'yaw', 0.0) or 0.0)
+        cy, sy_v = math.cos(vyaw), math.sin(vyaw)
         if is_alive:
             poses[vid] = (px, py, pz)
-        if is_alive or getattr(v, '_wreck_done', False):
-            vyaw = float(getattr(v, 'yaw', 0.0) or 0.0)
-            veh_obbs.append((vid, px, py, pz, 1.75, 3.45, math.cos(vyaw), math.sin(vyaw), 3.9))
+            veh_obbs.append((vid, px, py, pz, 1.75, 3.45, cy, sy_v, 3.9))
+        else:
+            veh_obbs.append((vid, px, py, pz, 2.05, 3.75, cy, sy_v, 4.3))
+            wreck_obbs_3d.append((px, pz, 1.95, 3.65, cy, sy_v, 4.15, py - 0.8, py + 2.6, None))
+    if len(wreck_obbs_3d) != len(_SPATIAL_GRID.dynamic_wreck_obbs):
+        _FAST_OBB_CACHE[0] = None
+        _WHISKER_STATIC_CACHE.clear()
+    _SPATIAL_GRID.dynamic_wreck_obbs = wreck_obbs_3d
 
     radar_active = ((now - _LAST_RADAR_POLL_TIME) <= 3.0) and ((now - _LAST_RADAR_JSON_TIME) >= 0.16)
     radar_vehicles = [] if radar_active else None
@@ -820,10 +1037,10 @@ def tick_battle_subengine(mock_vehicles, player_vehicle_id, map_name):
         if c_mode in ('ram_brawl', 'clinch', 'cliff_dive_ram') and tid is not None:
             ignore_vid = tid
 
-        # If not building radar snapshot, stagger distant (>165m from player) non-engaged bots across 2 slices
+        # Stagger distant (>130m from player) non-engaged bots across 2 slices (halves raycasting load!)
         prev_guid = getattr(v, '_subengine_guidance', None)
-        if not radar_active and is_alive and prev_guid is not None and vid != player_vehicle_id and tid is None:
-            if p_pose is not None and ((rx - p_pose[0]) ** 2 + (rz - p_pose[2]) ** 2) > 27225.0:
+        if is_alive and prev_guid is not None and vid != player_vehicle_id and tid is None:
+            if p_pose is not None and ((rx - p_pose[0]) ** 2 + (rz - p_pose[2]) ** 2) > 16900.0:
                 if (int(vid) & 1) != tick_parity and not prev_guid.get('wall_warning'):
                     continue
 
@@ -856,11 +1073,11 @@ def tick_battle_subengine(mock_vehicles, player_vehicle_id, map_name):
                 vo for vo in veh_obbs
                 if vo[0] != vid and abs(vo[2] - ry) <= 3.2 and (vo[1] - rx) ** 2 + (vo[3] - rz) ** 2 <= 289.0
             ]
-            # Check static 360-degree whisker cache (reused when hull moved < 0.55m and rotated < 0.045 rad)
+            # Check static 360-degree whisker cache (reused when hull moved < 1.1m and rotated < 0.095 rad)
             w_cached = _WHISKER_STATIC_CACHE.get(vid)
             if (w_cached is not None and
-                    (rx - w_cached[0]) ** 2 + (rz - w_cached[1]) ** 2 < 0.3025 and
-                    abs(math.atan2(math.sin(yaw - w_cached[2]), math.cos(yaw - w_cached[2]))) < 0.045):
+                    (rx - w_cached[0]) ** 2 + (rz - w_cached[1]) ** 2 < 1.21 and
+                    abs(math.atan2(math.sin(yaw - w_cached[2]), math.cos(yaw - w_cached[2]))) < 0.095):
                 st_dists, st_hits, st_hazs, sec_grades, sec_max_grades, sec_dy = w_cached[3], w_cached[4], w_cached[5], w_cached[6], w_cached[7], w_cached[8]
             else:
                 near_haz = _SPATIAL_GRID.is_near_hazard(rx, rz)
@@ -1083,28 +1300,28 @@ def tick_battle_subengine(mock_vehicles, player_vehicle_id, map_name):
             _raw_pw = ai_ord.get('plan_waypoints')
             # For dynamic orbit / wolfpack encirclement, show the multi-step 3D orbit arc;
             # otherwise prefer the bot's actual live 3D A* trajectory (_offh_live_3d_path) around terrain/obstacles!
+            def _append_wp_3d(pt_list, wp_item):
+                if isinstance(wp_item, (list, tuple)):
+                    if len(wp_item) >= 3:
+                        wx_p, wy_p, wz_p = float(wp_item[0]), float(wp_item[1]), float(wp_item[2])
+                        if abs(wy_p) < 0.01:
+                            wy_p, _, _ = _SPATIAL_GRID.sample_elevation_3d(wx_p, wz_p, ry)
+                        pt_list.append([round(wx_p, 1), round(wz_p, 1), round(wy_p, 1)])
+                    elif len(wp_item) == 2:
+                        wx_p, wz_p = float(wp_item[0]), float(wp_item[1])
+                        wy_p, _, _ = _SPATIAL_GRID.sample_elevation_3d(wx_p, wz_p, ry)
+                        pt_list.append([round(wx_p, 1), round(wz_p, 1), round(wy_p, 1)])
             if c_mode in ('circle_of_death', 'wolfpack_encircle') and isinstance(_raw_pw, (list, tuple)) and _raw_pw:
                 for _wp_p in _raw_pw[:6]:
-                    if isinstance(_wp_p, (list, tuple)) and len(_wp_p) >= 3:
-                        _plan_pts.append([round(float(_wp_p[0]), 1), round(float(_wp_p[2]), 1)])
-                    elif isinstance(_wp_p, (list, tuple)) and len(_wp_p) == 2:
-                        _plan_pts.append([round(float(_wp_p[0]), 1), round(float(_wp_p[1]), 1)])
+                    _append_wp_3d(_plan_pts, _wp_p)
             elif isinstance(_live_3d, (list, tuple)) and _live_3d:
-                for _wp_p in _live_3d[:7]:
-                    if isinstance(_wp_p, (list, tuple)) and len(_wp_p) >= 3:
-                        _plan_pts.append([round(float(_wp_p[0]), 1), round(float(_wp_p[2]), 1)])
-                    elif isinstance(_wp_p, (list, tuple)) and len(_wp_p) == 2:
-                        _plan_pts.append([round(float(_wp_p[0]), 1), round(float(_wp_p[1]), 1)])
+                for _wp_p in _live_3d[:8]:
+                    _append_wp_3d(_plan_pts, _wp_p)
             elif isinstance(_raw_pw, (list, tuple)) and _raw_pw:
                 for _wp_p in _raw_pw[:6]:
-                    if isinstance(_wp_p, (list, tuple)) and len(_wp_p) >= 3:
-                        _plan_pts.append([round(float(_wp_p[0]), 1), round(float(_wp_p[2]), 1)])
-                    elif isinstance(_wp_p, (list, tuple)) and len(_wp_p) == 2:
-                        _plan_pts.append([round(float(_wp_p[0]), 1), round(float(_wp_p[1]), 1)])
+                    _append_wp_3d(_plan_pts, _wp_p)
             elif ai_ord.get('move_position') is not None:
-                _mp_r = ai_ord.get('move_position')
-                if isinstance(_mp_r, (list, tuple)) and len(_mp_r) >= 3:
-                    _plan_pts.append([round(float(_mp_r[0]), 1), round(float(_mp_r[2]), 1)])
+                _append_wp_3d(_plan_pts, ai_ord.get('move_position'))
 
         radar_vehicles.append({
             'id': vid,
@@ -1166,8 +1383,143 @@ def tick_battle_subengine(mock_vehicles, player_vehicle_id, map_name):
     _LAST_TICK_TIME = now
 
 
+_MAP_TEX_CACHE = {}
+
+
+def _decode_dxt_to_bmp(dds_bytes, max_dim=512):
+    """Pure-Python DXT1/DXT3/DXT5 .dds decoder -> 24-bit uncompressed BMP bytes (zero external deps, works in Python 2.7 & 3.x)."""
+    try:
+        import struct as _st
+        if not dds_bytes or len(dds_bytes) < 128 or dds_bytes[:4] != b'DDS ':
+            return None
+        h_dds = _st.unpack_from('<I', dds_bytes, 12)[0]
+        w_dds = _st.unpack_from('<I', dds_bytes, 16)[0]
+        fourcc = dds_bytes[84:88]
+        if w_dds <= 0 or h_dds <= 0 or fourcc not in (b'DXT1', b'DXT3', b'DXT5'):
+            return None
+        bsize = 8 if fourcc == b'DXT1' else 16
+        bw = max(1, (w_dds + 3) // 4)
+        bh = max(1, (h_dds + 3) // 4)
+        step = 4
+        while (w_dds // step) > 256 and step < 16:
+            step *= 2
+        out_w = max(1, w_dds // step)
+        out_h = max(1, h_dds // step)
+        row_pad = (4 - (out_w * 3) % 4) % 4
+        stride = out_w * 3 + row_pad
+        pix = bytearray(stride * out_h)
+        off0 = 128
+        for oy in range(out_h):
+            sy = oy * step
+            by = sy // 4
+            py_in = sy & 3
+            dst_row = (out_h - 1 - oy) * stride
+            for ox in range(out_w):
+                sx = ox * step
+                bx = sx // 4
+                px_in = sx & 3
+                boff = off0 + (by * bw + bx) * bsize
+                if boff + bsize > len(dds_bytes):
+                    continue
+                c_off = boff if bsize == 8 else boff + 8
+                c0, c1, bits = _st.unpack_from('<HHI', dds_bytes, c_off)
+                r0 = ((c0 >> 11) & 31) * 255 // 31
+                g0 = ((c0 >> 5) & 63) * 255 // 63
+                b0 = (c0 & 31) * 255 // 31
+                r1 = ((c1 >> 11) & 31) * 255 // 31
+                g1 = ((c1 >> 5) & 63) * 255 // 63
+                b1 = (c1 & 31) * 255 // 31
+                code = (bits >> (2 * (py_in * 4 + px_in))) & 3
+                if code == 0:
+                    r, g, b = r0, g0, b0
+                elif code == 1:
+                    r, g, b = r1, g1, b1
+                elif c0 > c1 or bsize == 16:
+                    if code == 2:
+                        r = (2 * r0 + r1) // 3; g = (2 * g0 + g1) // 3; b = (2 * b0 + b1) // 3
+                    else:
+                        r = (r0 + 2 * r1) // 3; g = (g0 + 2 * g1) // 3; b = (b0 + 2 * b1) // 3
+                else:
+                    if code == 2:
+                        r = (r0 + r1) // 2; g = (g0 + g1) // 2; b = (b0 + b1) // 2
+                    else:
+                        r, g, b = 0, 0, 0
+                di = dst_row + ox * 3
+                pix[di] = b
+                pix[di + 1] = g
+                pix[di + 2] = r
+        fsize = 54 + len(pix)
+        hdr = _st.pack('<2sIHHI IIIHHIIIIII', b'BM', fsize, 0, 0, 54, 40, out_w, out_h, 1, 24, 0, len(pix), 2835, 2835, 0, 0)
+        return bytes(hdr) + bytes(pix)
+    except Exception:
+        return None
+
+
+def _load_map_texture_bytes(req_m):
+    """Returns (content_type, bytes) for map texture from maps3d/<map>/color.jpg or res/packages/<map>.pkg / gui.pkg."""
+    if req_m in _MAP_TEX_CACHE:
+        return _MAP_TEX_CACHE[req_m]
+    try:
+        # 1. Check maps3d/<map>/color.jpg in common locations relative to mod & game root
+        cands = []
+        d = _OFFHANGAR_DIR
+        for _ in range(7):
+            cands.append(os.path.join(d, 'maps3d', req_m, 'color.jpg'))
+            cands.append(os.path.join(d, 'tools', 'navedit', 'maps3d', req_m, 'color.jpg'))
+            cands.append(os.path.join(d, 'navedit', 'maps3d', req_m, 'color.jpg'))
+            d = os.path.dirname(d)
+        for p in cands:
+            if os.path.isfile(p):
+                raw = open(p, 'rb').read()
+                res = ('image/jpeg', raw)
+                _MAP_TEX_CACHE[req_m] = res
+                return res
+        # 2. Check res/packages/gui.pkg or <map>.pkg for .png / .dds minimap
+        import zipfile as _zf
+        d = _OFFHANGAR_DIR
+        pkg_dirs = []
+        for _ in range(7):
+            pkg_dirs.append(os.path.join(d, 'res', 'packages'))
+            d = os.path.dirname(d)
+        for pdir in pkg_dirs:
+            if not os.path.isdir(pdir):
+                continue
+            gui_pkg = os.path.join(pdir, 'gui.pkg')
+            if os.path.isfile(gui_pkg):
+                with _zf.ZipFile(gui_pkg, 'r') as zf:
+                    nl = zf.namelist()
+                    for ext, mime in (('.png', 'image/png'), ('.dds', 'image/bmp')):
+                        ap = 'gui/maps/icons/map/%s%s' % (req_m, ext)
+                        if ap in nl:
+                            raw = zf.read(ap)
+                            if ext == '.dds':
+                                bmp = _decode_dxt_to_bmp(raw, 512)
+                                if bmp:
+                                    res = ('image/bmp', bmp)
+                                    _MAP_TEX_CACHE[req_m] = res
+                                    return res
+                            else:
+                                res = (mime, raw)
+                                _MAP_TEX_CACHE[req_m] = res
+                                return res
+            mpkg = os.path.join(pdir, '%s.pkg' % req_m)
+            if os.path.isfile(mpkg):
+                with _zf.ZipFile(mpkg, 'r') as zf:
+                    for n in zf.namelist():
+                        nl_low = n.lower()
+                        if nl_low.endswith('mmap.dds') or (nl_low.endswith('color_tex.dds') and 'landscape' in nl_low):
+                            bmp = _decode_dxt_to_bmp(zf.read(n), 512)
+                            if bmp:
+                                res = ('image/bmp', bmp)
+                                _MAP_TEX_CACHE[req_m] = res
+                                return res
+    except Exception:
+        pass
+    return (None, None)
+
+
 class SubengineHTTPHandler(BaseHTTPRequestHandler):
-    """Zero-lock-contention internal HTTP server serving the Live 3D Tactical Radar."""
+    """Zero-lock-contention internal HTTP server serving the Live 3D Bot Tracker (pure observation, no editor clutter)."""
     def do_GET(self):
         global _LAST_RADAR_POLL_TIME
         _LAST_RADAR_POLL_TIME = time.time()
@@ -1176,17 +1528,48 @@ class SubengineHTTPHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.end_headers()
-                cur_m = _CURRENT_MAP_NAME or 'Standby'
+                cur_m = _CURRENT_MAP_NAME or '04_himmelsdorf'
                 html = VIEWER_HTML.replace('__MAP_NAME__', cur_m)
                 if isinstance(html, _UNICODE_TYPE):
                     html = html.encode('utf-8')
                 self.wfile.write(html)
+            elif self.path.startswith('/maps_list'):
+                db = _load_maps_database()
+                all_m = sorted(db.keys())
+                cur_m = _CURRENT_MAP_NAME or ('04_himmelsdorf' if '04_himmelsdorf' in db else (all_m[0] if all_m else '04_himmelsdorf'))
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                out = json.dumps({'maps': all_m, 'current': cur_m})
+                if isinstance(out, _UNICODE_TYPE):
+                    out = out.encode('utf-8')
+                self.wfile.write(out)
             elif self.path.startswith('/map_geom'):
+                if '?map=' in self.path:
+                    req_m = self.path.split('?map=', 1)[1].split('&')[0]
+                    if req_m and not _CURRENT_MAP_NAME:
+                        set_active_map(req_m)
+                elif not _CURRENT_MAP_NAME:
+                    set_active_map('04_himmelsdorf')
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
-                self.wfile.write(_RADAR_MAP_JSON)
+                self.wfile.write(_ensure_radar_map_json())
+            elif self.path.startswith('/map_tex'):
+                req_m = _CURRENT_MAP_NAME or '04_himmelsdorf'
+                if '?map=' in self.path:
+                    req_m = self.path.split('?map=', 1)[1].split('&')[0] or req_m
+                mime, img_bytes = _load_map_texture_bytes(req_m)
+                if img_bytes:
+                    self.send_response(200)
+                    self.send_header('Content-Type', mime)
+                    self.send_header('Cache-Control', 'max-age=3600')
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
             elif self.path.startswith('/state'):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
@@ -1237,170 +1620,474 @@ def stop_battle_subengine():
 
 
 VIEWER_HTML = """<!DOCTYPE html>
-<html>
+<html lang="ru">
 <head>
     <meta charset="utf-8">
-    <title>Offhangar Subengine // 360-Deg 3D Live Tactical Radar</title>
+    <title>Offhangar 3D Bot Tracker // Навигатор и Трекинг Ботов в Реальном Времени</title>
     <style>
         * { box-sizing: border-box; }
-        body { margin: 0; padding: 0; background: #0c0f14; color: #eee; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; overflow: hidden; user-select: none; }
-        #canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
-        #ui { position: absolute; top: 16px; left: 16px; background: rgba(16, 21, 29, 0.92); border: 1px solid #273344; border-radius: 8px; padding: 14px 18px; pointer-events: auto; box-shadow: 0 8px 32px rgba(0,0,0,0.6); }
-        h1 { margin: 0 0 6px 0; font-size: 15px; font-weight: 700; color: #00e1d9; letter-spacing: 0.8px; display: flex; align-items: center; gap: 8px; }
-        .live-dot { width: 8px; height: 8px; background: #00ff88; border-radius: 50%; box-shadow: 0 0 8px #00ff88; animation: pulse 1.8s infinite; }
+        body { margin: 0; padding: 0; background: #070b10; color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; overflow: hidden; user-select: none; }
+        #canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+        #canvas:active { cursor: grabbing; }
+        #ui { position: absolute; top: 12px; left: 12px; background: rgba(11, 16, 26, 0.94); border: 1px solid #263449; border-radius: 10px; padding: 12px 16px; width: 440px; box-shadow: 0 10px 36px rgba(0,0,0,0.75); backdrop-filter: blur(6px); z-index: 10; }
+        h1 { margin: 0 0 8px 0; font-size: 13.5px; font-weight: 800; color: #38bdf8; letter-spacing: 0.5px; display: flex; align-items: center; gap: 8px; }
+        .live-dot { width: 9px; height: 9px; background: #10b981; border-radius: 50%; box-shadow: 0 0 10px #10b981; animation: pulse 1.5s infinite; }
         @keyframes pulse { 0% { opacity: 0.4; } 50% { opacity: 1; } 100% { opacity: 0.4; } }
-        .stat-row { font-size: 12px; color: #94a3b8; margin: 4px 0; display: flex; gap: 12px; }
-        .stat-val { color: #f8fafc; font-weight: 600; }
-        .legend { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; padding-top: 8px; border-top: 1px solid #273344; max-width: 460px; }
+        .row { font-size: 11.5px; color: #94a3b8; margin: 4px 0; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+        .val { color: #f8fafc; font-weight: 700; }
+        .legend { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 11px; padding-top: 8px; border-top: 1px solid #1e293b; }
         .tag { display: inline-flex; align-items: center; gap: 5px; color: #cbd5e1; }
         .dot { width: 9px; height: 9px; border-radius: 2px; }
-        #toolbar { position: absolute; top: 16px; right: 16px; background: rgba(16, 21, 29, 0.92); border: 1px solid #273344; border-radius: 8px; padding: 8px 12px; display: flex; gap: 8px; }
-        button { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 6px 12px; font-size: 12px; cursor: pointer; transition: all 0.15s ease; }
-        button:hover { background: #334155; color: #38bdf8; }
+        #toolbar { position: absolute; top: 12px; right: 12px; background: rgba(11, 16, 26, 0.94); border: 1px solid #263449; border-radius: 10px; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 5px; max-width: calc(100vw - 470px); justify-content: flex-end; z-index: 10; box-shadow: 0 10px 36px rgba(0,0,0,0.75); }
+        button { background: #162032; color: #cbd5e1; border: 1px solid #2d3f58; border-radius: 6px; padding: 6px 10px; font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.12s ease; }
+        button:hover { background: #1e2d44; color: #38bdf8; border-color: #38bdf8; }
         button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
-        #bot-inspector { position: absolute; bottom: 16px; left: 16px; background: rgba(16, 21, 29, 0.94); border: 1px solid #273344; border-radius: 8px; padding: 12px 16px; font-size: 12px; min-width: 265px; display: none; }
-        #help { position: absolute; bottom: 16px; right: 16px; background: rgba(16, 21, 29, 0.78); border: 1px solid #273344; border-radius: 6px; padding: 6px 10px; font-size: 11px; color: #64748b; }
+        button.mode3d { background: #059669; border-color: #34d399; color: #fff; }
+        #bot-inspector { position: absolute; bottom: 14px; left: 12px; background: rgba(11, 16, 26, 0.95); border: 1px solid #263449; border-radius: 10px; padding: 12px 16px; font-size: 12px; min-width: 320px; display: none; z-index: 10; box-shadow: 0 10px 36px rgba(0,0,0,0.75); }
+        #help { position: absolute; bottom: 14px; right: 12px; background: rgba(11, 16, 26, 0.85); border: 1px solid #263449; border-radius: 8px; padding: 6px 12px; font-size: 11px; color: #94a3b8; z-index: 10; }
     </style>
 </head>
 <body>
     <div id="ui">
-        <h1><span class="live-dot"></span> OFFHANGAR SUBENGINE // 360-DEG 3D RADAR</h1>
-        <div class="stat-row">
-            <span>Map: <span id="map-name" class="stat-val">__MAP_NAME__</span></span>
-            <span>Active Bots: <span id="bot-count" class="stat-val" style="color:#00ff88">0</span></span>
-            <span>Radar FPS: <span id="fps-val" class="stat-val">60</span></span>
+        <h1><span class="live-dot"></span> OFFHANGAR // 3D ТРЕКЕР БОТОВ (LIVE)</h1>
+        <div class="row">
+            <span>Карта: <span id="map-name" class="val" style="color:#38bdf8">__MAP_NAME__</span></span>
+            <span>Ботов в бою: <span id="bot-count" class="val" style="color:#10b981">0</span></span>
+            <span>FPS: <span id="fps-val" class="val">60</span></span>
         </div>
-        <div class="stat-row">
-            <span>3D Solid OBBs: <span id="bld-count" class="stat-val">0</span></span>
-            <span>Destructibles: <span id="destr-count" class="stat-val">0</span></span>
-            <span>Engine: <span class="stat-val" style="color:#38bdf8">Free 3D Nav + 16-Ray 360</span></span>
+        <div class="row">
+            <span>Неразруш.: <span id="bld-count" class="val" style="color:#38bdf8">0</span></span>
+            <span>Непреод. разр.: <span id="imp-destr-count" class="val" style="color:#f43f5e">0</span></span>
+            <span>Преод. разр.: <span id="pass-destr-count" class="val" style="color:#f59e0b">0</span></span>
+        </div>
+        <div class="row">
+            <span>Подъёмы/Горочки: <span id="rubble-count" class="val" style="color:#a3e635">0</span></span>
+            <span>Окна и Позиции: <span id="win-count" class="val" style="color:#d946ef">0</span></span>
+            <span>Вид: <span id="cam-mode-lbl" class="val" style="color:#34d399">3D Перспектива</span></span>
         </div>
         <div class="legend">
-            <span class="tag"><span class="dot" style="background:#22c55e"></span> Allies</span>
-            <span class="tag"><span class="dot" style="background:#ef4444"></span> Enemies</span>
-            <span class="tag"><span class="dot" style="background:#eab308"></span> Player</span>
-            <span class="tag"><span class="dot" style="background:#00e5ff"></span> 3D Sight (Clear)</span>
-            <span class="tag"><span class="dot" style="background:#a855f7"></span> 3D Window/Hull-Down</span>
-            <span class="tag"><span class="dot" style="background:#f97316"></span> Steep Slope Ray</span>
-            <span class="tag"><span class="dot" style="background:#38bdf8"></span> 3D Solid Obstacles</span>
-            <span class="tag"><span class="dot" style="background:#f59e0b"></span> Destructible Props</span>
+            <span class="tag"><span class="dot" style="background:#22c55e"></span> Союзники</span>
+            <span class="tag"><span class="dot" style="background:#ef4444"></span> Враги</span>
+            <span class="tag"><span class="dot" style="background:#eab308"></span> Игрок</span>
+            <span class="tag"><span class="dot" style="background:#38bdf8"></span> <span id="leg-c0">Неразрушаемые здания</span></span>
+            <span class="tag"><span class="dot" style="background:#f43f5e"></span> <span id="leg-c3">Непреодолимые разр.</span></span>
+            <span class="tag"><span class="dot" style="background:#f59e0b"></span> <span id="leg-c1">Разрушаемые преодолимые</span></span>
+            <span class="tag"><span class="dot" style="background:#a3e635"></span> <span id="leg-c2">Горочки и подъёмы</span></span>
+            <span class="tag"><span class="dot" style="background:#d946ef"></span> Окна / Бойницы (по габаритам танка)</span>
         </div>
     </div>
 
     <div id="toolbar">
-        <button id="btn-plans" class="active" onclick="toggleOption('plans')">3D Live Paths & Plans</button>
-        <button id="btn-whiskers" class="active" onclick="toggleOption('whiskers')">16-Ray 360 Hull Vision</button>
-        <button id="btn-aim" class="active" onclick="toggleOption('aim')">3D Sight Rays</button>
-        <button id="btn-buildings" class="active" onclick="toggleOption('buildings')">3D Solid Obstacles</button>
-        <button id="btn-destr" onclick="toggleOption('destr')">Destructibles</button>
-        <button id="btn-reset" onclick="resetView()">Reset View</button>
+        <button id="btn-mode3d" class="active mode3d" onclick="toggle3D()">🎥 3D / 2D Вид</button>
+        <button id="btn-tex" class="active" onclick="toggleOption('tex')">🗺️ Подложка</button>
+        <button id="btn-grid3d" class="active" onclick="toggleOption('grid3d')">🟢 3D Рельеф</button>
+        <button id="btn-buildings" class="active" onclick="toggleOption('buildings')">🏢 Неразрушаемые (0)</button>
+        <button id="btn-impDestr" class="active" onclick="toggleOption('impDestr')">🚧 Непреодолимые разр. (3)</button>
+        <button id="btn-destr" class="active" onclick="toggleOption('destr')">🪵 Разрушаемые преод. (1)</button>
+        <button id="btn-rubble" class="active" onclick="toggleOption('rubble')">⛰️ Горочки / Подъёмы (2)</button>
+        <button id="btn-pockets" class="active" onclick="toggleOption('pockets')">🎯 Окна / Позиции</button>
+        <button id="btn-plans" class="active" onclick="toggleOption('plans')">🛣️ Пути (A*)</button>
+        <button id="btn-whiskers" class="active" onclick="toggleOption('whiskers')">📡 16 Лучей</button>
+        <button id="btn-aim" class="active" onclick="toggleOption('aim')">🔫 Прострел (LOS)</button>
+        <button onclick="resetView()">Сброс камеры</button>
     </div>
 
     <div id="bot-inspector">
-        <div style="font-weight:700;color:#38bdf8;margin-bottom:6px" id="insp-name">Bot Inspector</div>
+        <div style="font-weight:800;color:#38bdf8;margin-bottom:6px;display:flex;justify-content:space-between">
+            <span id="insp-name">Танк</span>
+            <span style="font-size:10.5px;color:#94a3b8;cursor:pointer" onclick="selectedVehicleId=null;document.getElementById('bot-inspector').style.display='none'">[✕]</span>
+        </div>
         <div id="insp-details" style="color:#cbd5e1;line-height:1.55"></div>
     </div>
 
-    <div id="help">Pan: Drag LMB | Zoom: Wheel | Follow Bot: Click Tank | Reset: Double Click</div>
+    <div id="help">ЛКМ: Вращение 3D / Клик по танку — слежение | ПКМ или Shift+ЛКМ: Панорама | Колесо: Зум</div>
     <canvas id="canvas"></canvas>
 
     <script>
+        const MAP_FEATURES = {
+            '01_karelia': { title: 'Карелия', c0: 'Скалы и валуны', c3: 'Тяжёлые укрепления / камни', c2: 'Подъёмы и каменные насыпи', c1: 'Разрушаемые заборы / деревья' },
+            '02_malinovka': { title: 'Малиновка', c0: 'Каменные дома и церковь', c3: 'Тяжёлые деревенские постройки', c2: 'Разрушенные горочки / окопы', c1: 'Деревянные избы и плетни (Преодолимые)' },
+            '03_campania': { title: 'Провинция', c0: 'Каменные здания и монастырь', c3: 'Тяжёлые каменные постройки', c2: 'Серпантины и завалы (Подъёмы)', c1: 'Виноградники, заборы и сараи (Преодолимые)' },
+            '04_himmelsdorf': { title: 'Химмельсдорф', c0: 'Городские кварталы и замок', c3: 'Ж/Д Вагоны и составы (Непреодолимые)', c2: 'Разрушенные горочки и завалы (Подъёмы)', c1: 'Машины, ларьки и заборы (Преодолимые)' },
+            '05_prohorovka': { title: 'Прохоровка', c0: 'Насыпь и вокзальные здания', c3: 'Ж/Д Вагоны на переезде (Непреодолимые)', c2: 'Переезды и холмы (Подъёмы)', c1: 'Деревянные избы и заборы (Преодолимые)' },
+            '06_ensk': { title: 'Энск', c0: 'Кирпичные дома и заводы', c3: 'Ж/Д Вагоны и локомотивы (Непреодолимые)', c2: 'Разрушенные горочки и завалы', c1: 'Деревянные сараи и заборы (Преодолимые)' },
+            '07_lakeville': { title: 'Ласвилль', c0: 'Каменные дома, кирха и скалы', c3: 'Тяжёлые городские постройки', c2: 'Завалы и подъёмы ущелья', c1: 'Деревянные пристройки и машины (Преодолимые)' },
+            '08_ruinberg': { title: 'Руинберг', c0: 'Разрушенные кварталы и собор', c3: 'Тяжёлые руины и Ж/Д объекты', c2: 'Разрушенные горочки и проломы (Подъёмы)', c1: 'Деревянные постройки и заборы (Преодолимые)' },
+            '10_hills': { title: 'Рудники', c0: 'Скалы, маяк и рудник', c3: 'Тяжёлые шахтные конструкции', c2: 'Центральный подъём и насыпи', c1: 'Деревянные дома и заборы (Преодолимые)' },
+            '11_murovanka': { title: 'Мурованка', c0: 'Каменные дома и мельница', c3: 'Тяжёлые деревенские постройки', c2: 'Холмы и пологие подъёмы', c1: 'Деревянные избы и заборы (Преодолимые)' },
+            '13_erlenberg': { title: 'Эрленберг', c0: 'Замок, каменные дома и опоры', c3: 'Тяжёлые городские постройки', c2: 'Каменные мосты и подъёмы', c1: 'Деревянные дома и заборы (Преодолимые)' },
+            '14_siegfried_line': { title: 'Линия Зигфрида', c0: 'Бетонные ДОТы и кварталы', c3: 'Бетонные надолбы «Зубы дракона» (Непреодолимые)', c2: 'Воронки и разрушенные горочки (Подъёмы)', c1: 'Разрушаемые стены и заборы (Преодолимые)' },
+            '15_komarin': { title: 'Комарин', c0: 'Каменные постройки и доты', c3: 'Надолбы и тяжёлые постройки', c2: 'Мосты и береговые подъёмы', c1: 'Деревянные избы и заборы (Преодолимые)' },
+            '17_munchen': { title: 'Уайдпарк', c0: 'Городские дома и виадук', c3: 'Ж/Д Вагоны на насыпи (Непреодолимые)', c2: 'Ж/Д насыпь, арки и завалы (Подъёмы)', c1: 'Машины, заборы и будки (Преодолимые)' },
+            '18_cliff': { title: 'Утёс', c0: 'Скалы и маяк', c3: 'Тяжёлые скальные уступы', c2: 'Горные тропы и подъёмы', c1: 'Деревянные постройки и заборы (Преодолимые)' },
+            '19_monastery': { title: 'Монастырь', c0: 'Монастырь и каменные дома', c3: 'Тяжёлые каменные стены', c2: 'Террасы и подъёмы во двор', c1: 'Беседки, заборы и сараи (Преодолимые)' },
+            '22_slough': { title: 'Топь', c0: 'Замки и скалы', c3: 'Тяжёлые каменные руины', c2: 'Мосты и болотные тропы', c1: 'Деревянные сараи и заборы (Преодолимые)' },
+            '23_westfeld': { title: 'Вестфилд', c0: 'Каменные дома и опоры виадука', c3: 'Тяжёлые каменные постройки', c2: 'Разрушенные горочки и подъёмы', c1: 'Деревянные сараи и заборы (Преодолимые)' },
+            '28_desert': { title: 'Песчаная река', c0: 'Скалы и глинобитные крепости', c3: 'Тяжёлые каменные постройки', c2: 'Барханы и песчаные подъёмы', c1: 'Глинобитные дувалы и навесы (Преодолимые)' },
+            '29_el_hallouf': { title: 'Эль-Халлуф', c0: 'Скалы и каменные дома', c3: 'Тяжёлые каменные уступы', c2: 'Серпантины и подъёмы каньона', c1: 'Глинобитные постройки и заборы (Преодолимые)' },
+            '31_airfield': { title: 'Аэродром', c0: 'Скалы и бункеры', c3: 'Ангары и тяжёлая техника (Непреодолимые)', c2: 'Холмы и взлётные подъёмы', c1: 'Палатки, заборы и пропсы (Преодолимые)' },
+            '33_fjord': { title: 'Фьорды', c0: 'Скалы, доты и портовые дома', c3: 'Тяжёлые портовые постройки', c2: 'Горные перевалы и завалы (Подъёмы)', c1: 'Деревянные домики и заборы (Преодолимые)' },
+            '34_redshire': { title: 'Редшир', c0: 'Замок и каменные дома', c3: 'Тяжёлые фермерские постройки', c2: 'Холмы, броды и мосты', c1: 'Деревянные изгороди и сараи (Преодолимые)' },
+            '35_steppes': { title: 'Степи', c0: 'Скалы и насыпь', c3: 'Ж/Д Составы и валуны (Непреодолимые)', c2: 'Балки и степные подъёмы', c1: 'Заборы, телеги и сараи (Преодолимые)' },
+            '36_fishing_bay': { title: 'Рыбацкая бухта', c0: 'Каменные дома и причал', c3: 'Тяжёлые городские постройки', c2: 'Холмы и центральные завалы', c1: 'Деревянные сараи, лодки и заборы (Преодолимые)' },
+            '37_caucasus': { title: 'Перевал', c0: 'Скалы и опоры моста', c3: 'Тяжёлые скальные валуны', c2: 'Мост, ледник и горные подъёмы', c1: 'Деревянные постройки и заборы (Преодолимые)' },
+            '38_mannerheim_line': { title: 'Заполярье', c0: 'Скалы и бетонные ДОТы', c3: 'Гранитные надолбы и укрепления', c2: 'Снежные перевалы и подъёмы', c1: 'Деревянные постройки и заборы (Преодолимые)' },
+            '39_crimea': { title: 'Южный берег', c0: 'Скалы и каменные виллы', c3: 'Тяжёлые курортные постройки', c2: 'Серпантины, мосты и террасы', c1: 'Беседки, заборы и пляжные домики (Преодолимые)' },
+            '42_north_america': { title: 'Порт', c0: 'Портовые склады и цеха', c3: 'Ж/Д Вагоны и составы (Непреодолимые)', c2: '3D Эстакады, мосты и завалы (Подъёмы)', c1: 'Машины, будки и заборы (Преодолимые)' },
+            '44_north_america': { title: 'Лайв Окс', c0: 'Городские здания и вокзал', c3: 'Ж/Д Вагоны и мостовые опоры (Непреодолимые)', c2: 'Ж/Д мосты и болотные тропы', c1: 'Деревянные дома и заборы (Преодолимые)' },
+            '45_north_america': { title: 'Хайвей', c0: 'Городские кварталы и заводы', c3: 'Ж/Д Вагоны и тяжёлые цеха (Непреодолимые)', c2: 'Мосты и подъёмы в город', c1: 'Фермы, заборы и машины (Преодолимые)' },
+            '47_canada_a': { title: 'Тихий берег', c0: 'Скалы и здания вокзала', c3: 'Ж/Д Вагоны и тяжёлые дома (Непреодолимые)', c2: 'Ж/Д переезды и полуостров', c1: 'Деревянные коттеджи и заборы (Преодолимые)' },
+            '51_asia': { title: 'Хребет Дракона', c0: 'Каменные храмы и скалы', c3: 'Тяжёлые каменные фундаменты (Непреодолимые)', c2: 'Рисовые террасы, мосты и подъёмы', c1: 'Деревянные хижины деревни и заборы (Преодолимые)' }
+        };
+        function getMapFeat(m) {
+            return MAP_FEATURES[m] || { title: m, c0: 'Неразрушаемые здания / скалы', c3: 'Непреодолимые объекты', c2: 'Разрушенные горочки / подъёмы', c1: 'Разрушаемые преодолимые объекты' };
+        }
         const canvas = document.getElementById('canvas');
         const ctx = canvas.getContext('2d', { alpha: false });
-        // Pre-rendered 2048x2048 world-space canvas so panning/zooming/following a bot is a single GPU drawImage blit!
-        const WORLD_TEX_SIZE = 2048;
-        const worldCanvas = document.createElement('canvas');
-        worldCanvas.width = WORLD_TEX_SIZE;
-        worldCanvas.height = WORLD_TEX_SIZE;
-        const worldCtx = worldCanvas.getContext('2d', { alpha: false });
-        let worldDirty = true;
+        let width = window.innerWidth, height = window.innerHeight;
 
-        let width = 1280, height = 720;
-        let scale = 1.0;
-        let panX = 640, panY = 360;
-        let isDragging = false;
-        let startX = 0, startY = 0;
+        let is3D = true;
+        let camYaw = 0.0, camPitch = 0.80, camDist = 640.0;
+        let camTx = 0.0, camTy = 8.0, camTz = 0.0;
+        let scale2D = 1.0, panX2D = 640, panY2D = 360;
+        let dragMode = 0, lastMx = 0, lastMy = 0, clickMoved = false;
 
         let loadedMapName = '';
         let bounds = [-500, -500, 500, 500];
-        let solidBuildings = [];
-        let destrProps = [];
+        let allObbs = [];
+        let terrainData = null;
+        let rubblePts = [];
+        let pocketsData = [];
+        let routesData = [];
         let vehicles = [];
         let vehMap = new Map();
         let interpPose = new Map();
         let selectedVehicleId = null;
 
-        let opts = { plans: true, whiskers: true, aim: true, buildings: true, destr: false };
+        const texCanvas = document.createElement('canvas');
+        texCanvas.width = 1024;
+        texCanvas.height = 1024;
+        const texCtx = texCanvas.getContext('2d');
+        let mapImg = null;
+        let texReady = false;
 
-        function toggleOption(key) {
-            opts[key] = !opts[key];
-            const btn = document.getElementById('btn-' + key);
-            if (btn) btn.className = opts[key] ? 'active' : '';
-            if (key === 'buildings' || key === 'destr') worldDirty = true;
+        let opts = {
+            tex: true, grid3d: true, plans: true, whiskers: true, aim: true,
+            buildings: true, impDestr: true, destr: true, rubble: true, pockets: true
+        };
+
+        function toggleOption(k) {
+            opts[k] = !opts[k];
+            const b = document.getElementById('btn-' + k);
+            if (b) b.className = opts[k] ? 'active' : '';
+        }
+
+        function toggle3D() {
+            is3D = !is3D;
+            const b = document.getElementById('btn-mode3d');
+            const l = document.getElementById('cam-mode-lbl');
+            if (is3D) {
+                b.className = 'active mode3d';
+                l.innerText = '3D Перспектива';
+                l.style.color = '#34d399';
+            } else {
+                b.className = 'active';
+                l.innerText = '2D Тактический';
+                l.style.color = '#38bdf8';
+            }
+        }
+
+        function sampleY(wx, wz) {
+            if (!terrainData || !terrainData.heights_dm) return 0.0;
+            const gx = Math.floor((wx - terrainData.ox) / terrainData.cs + 0.5);
+            const gz = Math.floor((wz - terrainData.oz) / terrainData.cs + 0.5);
+            if (gx >= 0 && gx < terrainData.w && gz >= 0 && gz < terrainData.h) {
+                return terrainData.heights_dm[gz * terrainData.w + gx] * 0.1;
+            }
+            return 0.0;
+        }
+
+        function resetView() {
+            selectedVehicleId = null;
+            document.getElementById('bot-inspector').style.display = 'none';
+            const wW = Math.max(100, bounds[2] - bounds[0]);
+            const wH = Math.max(100, bounds[3] - bounds[1]);
+            camTx = (bounds[0] + bounds[2]) * 0.5;
+            camTz = (bounds[1] + bounds[3]) * 0.5;
+            camTy = sampleY(camTx, camTz);
+            camDist = Math.max(wW, wH) * 0.68;
+            camYaw = 0.0;
+            camPitch = 0.80;
+            scale2D = Math.min(width / wW, height / wH) * 0.88;
+            panX2D = width * 0.5 - camTx * scale2D;
+            panY2D = height * 0.5 + camTz * scale2D;
         }
 
         function resize() {
             width = canvas.width = window.innerWidth;
             height = canvas.height = window.innerHeight;
-            resetView();
         }
-
-        function resetView() {
-            const worldW = Math.max(100, bounds[2] - bounds[0]);
-            const worldH = Math.max(100, bounds[3] - bounds[1]);
-            const cx = (bounds[0] + bounds[2]) * 0.5;
-            const cz = (bounds[1] + bounds[3]) * 0.5;
-            scale = Math.min(width / worldW, height / worldH) * 0.90;
-            panX = width / 2 - cx * scale;
-            panY = height / 2 + cz * scale;
-        }
-
         window.addEventListener('resize', resize);
-        window.addEventListener('load', resize);
+        resize();
 
+        let camEx = 0, camEy = 100, camEz = 0;
+        let rxX = 1, rxY = 0, rxZ = 0, upX = 0, upY = 1, upZ = 0, fwX = 0, fwY = 0, fwZ = 1, fovScale = 900;
+
+        function updateCam() {
+            const cp = Math.cos(camPitch), sp = Math.sin(camPitch);
+            const cy = Math.cos(camYaw), sy = Math.sin(camYaw);
+            camEx = camTx - sy * cp * camDist;
+            camEy = camTy + sp * camDist;
+            camEz = camTz - cy * cp * camDist;
+            fwX = sy * cp; fwY = -sp; fwZ = cy * cp;
+            rxX = cy; rxY = 0; rxZ = -sy;
+            upX = sy * sp; upY = cp; upZ = cy * sp;
+            fovScale = Math.min(width, height) * 0.92;
+        }
+
+        function project3D(wx, wy, wz) {
+            if (!is3D) return [panX2D + wx * scale2D, panY2D - wz * scale2D, 100.0];
+            const dx = wx - camEx, dy = (wy || 0) - camEy, dz = wz - camEz;
+            const cz = dx * fwX + dy * fwY + dz * fwZ;
+            if (cz < 4.0) return null;
+            const cx = dx * rxX + dy * rxY + dz * rxZ;
+            const cy = dx * upX + dy * upY + dz * upZ;
+            const invZ = fovScale / cz;
+            return [width * 0.5 + cx * invZ, height * 0.5 - cy * invZ, cz];
+        }
+
+        canvas.addEventListener('contextmenu', e => e.preventDefault());
         canvas.addEventListener('mousedown', e => {
-            if (e.button === 0) {
-                isDragging = true;
-                startX = e.clientX - panX;
-                startY = e.clientY - panY;
-                checkVehicleClick(e.clientX, e.clientY);
+            lastMx = e.clientX; lastMy = e.clientY; clickMoved = false;
+            dragMode = (e.button === 2 || e.button === 1 || e.shiftKey) ? 2 : 1;
+        });
+        window.addEventListener('mousemove', e => {
+            if (!dragMode) return;
+            const dx = e.clientX - lastMx, dy = e.clientY - lastMy;
+            if (Math.abs(dx) + Math.abs(dy) > 3) clickMoved = true;
+            lastMx = e.clientX; lastMy = e.clientY;
+            if (is3D) {
+                if (dragMode === 1) {
+                    camYaw += dx * 0.0065;
+                    camPitch = Math.max(0.18, Math.min(1.52, camPitch + dy * 0.0060));
+                } else {
+                    selectedVehicleId = null;
+                    const pf = camDist * 0.0014;
+                    const cy = Math.cos(camYaw), sy = Math.sin(camYaw);
+                    camTx -= (dx * cy + dy * sy) * pf;
+                    camTz -= (-dx * sy + dy * cy) * pf;
+                    camTy = sampleY(camTx, camTz);
+                }
+            } else {
+                selectedVehicleId = null;
+                panX2D += dx; panY2D += dy;
             }
         });
-
-        canvas.addEventListener('mousemove', e => {
-            if (isDragging) {
-                panX = e.clientX - startX;
-                panY = e.clientY - startY;
+        window.addEventListener('mouseup', e => {
+            if (dragMode === 1 && !clickMoved && e.button === 0) {
+                let bestV = null, bestD = 26.0;
+                for (let i = 0; i < vehicles.length; i++) {
+                    const v = vehicles[i];
+                    const p = interpPose.get(v.id) || v;
+                    const pr = project3D(p.x, (v.y || sampleY(p.x, p.z)) + 1.5, p.z);
+                    if (!pr) continue;
+                    const d = Math.hypot(pr[0] - e.clientX, pr[1] - e.clientY);
+                    if (d < bestD) { bestD = d; bestV = v; }
+                }
+                selectedVehicleId = bestV ? bestV.id : null;
+                updateInspector(bestV);
             }
+            dragMode = 0;
         });
-
-        window.addEventListener('mouseup', () => isDragging = false);
-        canvas.addEventListener('dblclick', () => { selectedVehicleId = null; resetView(); });
-
         canvas.addEventListener('wheel', e => {
             e.preventDefault();
-            const mouseX = e.clientX;
-            const mouseY = e.clientY;
-            const zoom = e.deltaY < 0 ? 1.15 : 0.87;
-            panX = mouseX - (mouseX - panX) * zoom;
-            panY = mouseY - (mouseY - panY) * zoom;
-            scale *= zoom;
+            if (is3D) {
+                camDist = Math.max(30.0, Math.min(2000.0, camDist * (e.deltaY < 0 ? 0.86 : 1.16)));
+            } else {
+                const f = e.deltaY < 0 ? 1.15 : 0.87;
+                panX2D = e.clientX - (e.clientX - panX2D) * f;
+                panY2D = e.clientY - (e.clientY - panY2D) * f;
+                scale2D *= f;
+            }
         });
 
-        function w2s(wx, wz) { return [panX + wx * scale, panY - wz * scale]; }
-        function s2w(sx, sy) { return [(sx - panX) / scale, -(sy - panY) / scale]; }
-
-        function checkVehicleClick(sx, sy) {
-            const [wx, wz] = s2w(sx, sy);
-            let clicked = null;
-            let minDist = 14.0 / scale;
-            for (let i = 0; i < vehicles.length; i++) {
-                const v = vehicles[i];
-                const d = Math.hypot(v.x - wx, v.z - wz);
-                if (d < minDist) { minDist = d; clicked = v; }
+        function bakeUnderlayTexture() {
+            texCtx.fillStyle = '#0c131d';
+            texCtx.fillRect(0, 0, 1024, 1024);
+            if (mapImg && mapImg.complete && mapImg.naturalWidth > 0) {
+                texCtx.drawImage(mapImg, 0, 0, 1024, 1024);
+                texReady = true;
+                return;
             }
-            selectedVehicleId = clicked ? clicked.id : null;
-            updateInspector(clicked);
+            if (!terrainData || !terrainData.heights_dm) return;
+            const tw = terrainData.w, th = terrainData.h, hdm = terrainData.heights_dm, fls = terrainData.flags;
+            let minH = 9999, maxH = -9999;
+            for (let i = 0; i < hdm.length; i++) {
+                const y = hdm[i] * 0.1;
+                if (y < minH) minH = y;
+                if (y > maxH) maxH = y;
+            }
+            const spanH = Math.max(4.0, maxH - minH);
+            const cellW = 1024 / tw, cellH = 1024 / th;
+            for (let gz = 0; gz < th; gz++) {
+                const r0 = gz * tw;
+                const py = (th - 1 - gz) * cellH;
+                for (let gx = 0; gx < tw; gx++) {
+                    const y = hdm[r0 + gx] * 0.1;
+                    const hn = Math.max(0, Math.min(1, (y - minH) / spanH));
+                    const fl = fls[r0 + gx];
+                    const yR = (gx + 1 < tw) ? hdm[r0 + gx + 1] * 0.1 : y;
+                    const yU = (gz + 1 < th) ? hdm[(gz + 1) * tw + gx] * 0.1 : y;
+                    const shade = Math.max(0.55, Math.min(1.35, 1.0 + ((yR - y) - (yU - y)) * 0.12));
+                    let r = (34 + hn * 55) * shade, g = (46 + hn * 52) * shade, b = (36 + hn * 38) * shade;
+                    if (fl === 4) { r = 14; g = 65; b = 115; }
+                    else if (fl === 5) { r = 95; g = 55; b = 38; }
+                    else if (fl === 0) { r = 28; g = 34; b = 46; }
+                    else if (fl === 3) { r = 74; g = 98; b = 42; }
+                    texCtx.fillStyle = `rgb(${r|0},${g|0},${b|0})`;
+                    texCtx.fillRect(gx * cellW, py, Math.ceil(cellW), Math.ceil(cellH));
+                }
+            }
+            texReady = true;
+        }
+
+        // Draw sculpted Low-Poly 3D Model with LOD, early frustum culling, and batched canvas strokes
+        function drawLowPolyModel(o) {
+            const cx = o[0], cz = o[1], hw = o[2], hl = o[3], yaw = o[4], minY = o[5], maxY = o[6], fl = o[7];
+            const hGrid = (o.length >= 9 && Array.isArray(o[8])) ? o[8] : null;
+            const winMeta = (o.length >= 10 && Array.isArray(o[9])) ? o[9] : null;
+            const c = Math.cos(yaw), s = Math.sin(yaw);
+
+            // Fast Bounding Sphere Frustum Culling: skip projection completely if off-screen
+            const pMid = project3D(cx, (minY + maxY) * 0.5, cz);
+            const bRadius = Math.max(hw, hl) * 2.2 + 50.0;
+            if (pMid && (pMid[0] < -bRadius || pMid[0] > width + bRadius || pMid[1] < -bRadius || pMid[1] > height + bRadius)) return;
+
+            let strokeCol = 'rgba(56, 189, 248, 0.82)';
+            let fillCol = 'rgba(15, 23, 42, 0.70)';
+            if (fl === 3) {
+                strokeCol = 'rgba(244, 63, 94, 0.92)';
+                fillCol = 'rgba(159, 18, 57, 0.50)';
+            } else if (fl === 2) {
+                strokeCol = 'rgba(163, 230, 53, 0.82)';
+                fillCol = 'rgba(132, 204, 22, 0.25)';
+            } else if (fl === 1) {
+                strokeCol = 'rgba(245, 158, 11, 0.70)';
+                fillCol = 'rgba(180, 83, 9, 0.22)';
+            }
+
+            // LOD: When camera is zoomed out (camDist > 180), render clean 4-corner 3D box (1 quad instead of 16 sub-quads)
+            if (is3D && hGrid && (hGrid.length === 25 || hGrid.length === 9) && camDist <= 180) {
+                const N = (hGrid.length === 25) ? 5 : 3;
+                const halfN = (N - 1) * 0.5;
+                const gridPts = [];
+                for (let iz = 0; iz < N; iz++) {
+                    const lz = ((iz - halfN) / halfN) * hl;
+                    for (let ix = 0; ix < N; ix++) {
+                        const lx = ((ix - halfN) / halfN) * hw;
+                        const wx = cx + lx * c + lz * s;
+                        const wz = cz - lx * s + lz * c;
+                        const wy = minY + Math.max(0.2, hGrid[iz * N + ix] * 0.1);
+                        const pr = project3D(wx, wy, wz);
+                        if (!pr) return;
+                        gridPts.push(pr);
+                    }
+                }
+
+                // Batch fill sub-quads
+                ctx.fillStyle = fillCol;
+                for (let iz = 0; iz < N - 1; iz++) {
+                    for (let ix = 0; ix < N - 1; ix++) {
+                        const i0 = iz * N + ix, i1 = i0 + 1, i2 = i0 + N + 1, i3 = i0 + N;
+                        ctx.beginPath();
+                        ctx.moveTo(gridPts[i0][0], gridPts[i0][1]);
+                        ctx.lineTo(gridPts[i1][0], gridPts[i1][1]);
+                        ctx.lineTo(gridPts[i2][0], gridPts[i2][1]);
+                        ctx.lineTo(gridPts[i3][0], gridPts[i3][1]);
+                        ctx.closePath();
+                        ctx.fill();
+                    }
+                }
+
+                // Batch outline stroke (single stroke call per building instead of 16)
+                ctx.strokeStyle = strokeCol;
+                ctx.lineWidth = (fl === 1) ? 0.9 : 1.1;
+                ctx.beginPath();
+                for (let ix = 0; ix < N - 1; ix++) {
+                    ctx.moveTo(gridPts[ix][0], gridPts[ix][1]); ctx.lineTo(gridPts[ix + 1][0], gridPts[ix + 1][1]);
+                    const b0 = (N - 1) * N + ix;
+                    ctx.moveTo(gridPts[b0][0], gridPts[b0][1]); ctx.lineTo(gridPts[b0 + 1][0], gridPts[b0 + 1][1]);
+                }
+                for (let iz = 0; iz < N - 1; iz++) {
+                    const l0 = iz * N, l1 = (iz + 1) * N;
+                    ctx.moveTo(gridPts[l0][0], gridPts[l0][1]); ctx.lineTo(gridPts[l1][0], gridPts[l1][1]);
+                    const r0 = iz * N + (N - 1), r1 = (iz + 1) * N + (N - 1);
+                    ctx.moveTo(gridPts[r0][0], gridPts[r0][1]); ctx.lineTo(gridPts[r1][0], gridPts[r1][1]);
+                }
+
+                // Corner vertical pillars
+                const cIndices = [0, N - 1, N * N - 1, N * (N - 1)];
+                const cornerL = [[-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]];
+                for (let ci = 0; ci < 4; ci++) {
+                    const lx = cornerL[ci][0], lz = cornerL[ci][1];
+                    const pb = project3D(cx + lx * c + lz * s, minY, cz - lx * s + lz * c);
+                    const pt = gridPts[cIndices[ci]];
+                    if (pb && pt) { ctx.moveTo(pb[0], pb[1]); ctx.lineTo(pt[0], pt[1]); }
+                }
+                ctx.stroke();
+
+                // Highlight 3D firing window / embrasure aperture if present (winMeta[3] === 1)
+                if (opts.pockets && winMeta && winMeta[3] === 1) {
+                    const sillY = minY + winMeta[0] * 0.1;
+                    const lintelY = minY + winMeta[1] * 0.1;
+                    const wSpan = Math.min(hw * 0.55, Math.max(0.8, winMeta[2] * 0.05));
+                    const w0 = project3D(cx - wSpan * c, sillY, cz + wSpan * s);
+                    const w1 = project3D(cx + wSpan * c, sillY, cz - wSpan * s);
+                    const w2 = project3D(cx + wSpan * c, lintelY, cz - wSpan * s);
+                    const w3 = project3D(cx - wSpan * c, lintelY, cz + wSpan * s);
+                    if (w0 && w1 && w2 && w3) {
+                        ctx.strokeStyle = '#e879f9';
+                        ctx.fillStyle = 'rgba(217, 70, 239, 0.28)';
+                        ctx.lineWidth = 1.5;
+                        ctx.beginPath();
+                        ctx.moveTo(w0[0], w0[1]); ctx.lineTo(w1[0], w1[1]);
+                        ctx.lineTo(w2[0], w2[1]); ctx.lineTo(w3[0], w3[1]);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.stroke();
+                    }
+                }
+                return;
+            }
+
+            const corners = [[-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]];
+            const bPts = [], tPts = [];
+            for (let i = 0; i < 4; i++) {
+                const lx = corners[i][0], lz = corners[i][1];
+                const wx = cx + lx * c + lz * s, wz = cz - lx * s + lz * c;
+                const pb = project3D(wx, minY, wz);
+                const pt = project3D(wx, maxY, wz);
+                if (!pb || !pt) return;
+                bPts.push(pb); tPts.push(pt);
+            }
+            if (bPts[0][0] < -150 && bPts[2][0] < -150) return;
+            if (bPts[0][0] > width + 150 && bPts[2][0] > width + 150) return;
+
+            ctx.fillStyle = fillCol;
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = (fl === 1) ? 0.9 : 1.15;
+            ctx.beginPath();
+            ctx.moveTo(tPts[0][0], tPts[0][1]);
+            for (let i = 1; i < 4; i++) ctx.lineTo(tPts[i][0], tPts[i][1]);
+            ctx.closePath();
+            ctx.fill();
+            if (is3D) {
+                for (let i = 0; i < 4; i++) {
+                    ctx.moveTo(bPts[i][0], bPts[i][1]);
+                    ctx.lineTo(tPts[i][0], tPts[i][1]);
+                }
+            }
+            ctx.stroke();
         }
 
         function updateInspector(v) {
@@ -1410,93 +2097,17 @@ VIEWER_HTML = """<!DOCTYPE html>
             document.getElementById('insp-name').innerText = (v.name || 'Bot') + ' [ID: ' + v.id + ']';
             const pitchDeg = ((v.gun_pitch || 0) * 180 / Math.PI).toFixed(1);
             const slopeDeg = (Math.atan(v.slope_ahead || 0) * 180 / Math.PI).toFixed(1);
-            const sightStatus = !v.target_id ? 'Scanning' : (v.los_clear ? (v.los_window ? '<span style="color:#a855f7">3D Window / Hull-Down</span>' : '<span style="color:#00e5ff">3D Direct LOS</span>') : '<span style="color:#f97316">3D Wall Occluded</span>');
+            const sightStatus = !v.target_id ? 'Поиск цели' : (v.los_clear ? (v.los_window ? '<span style="color:#d946ef">Прострел через окно/бойницу</span>' : '<span style="color:#00e5ff">Прямая видимость (LOS)</span>') : '<span style="color:#f97316">Перекрыто 3D-препятствием</span>');
             document.getElementById('insp-details').innerHTML =
-                'Team: ' + (v.team === 1 ? '<span style="color:#22c55e">Team 1</span>' : '<span style="color:#ef4444">Team 2</span>') + ' | Class: <b>' + (v.class || 'Tank') + '</b><br>' +
-                'Mode: <span style="color:#38bdf8;font-weight:700">' + (v.mode || 'route') + '</span>' + (v.route_id ? ' | Sector: <span style="color:#fbbf24">' + v.route_id + '</span>' : '') + '<br>' +
-                (v.tactic_reason ? 'Why: <span style="color:#e879f9">' + v.tactic_reason + '</span><br>' : '') +
-                (v.action_desc ? 'Plan: <span style="color:#4ade80">' + v.action_desc + '</span><br>' : '') +
-                'HP: ' + (v.hp || 0) + ' / ' + (v.max_hp || 0) + ' (' + Math.round((v.hp / (v.max_hp || 1)) * 100) + '%)<br>' +
-                '3D Pos: (' + v.x.toFixed(1) + ', <b>' + (v.y || 0).toFixed(1) + 'm</b>, ' + v.z.toFixed(1) + ')<br>' +
-                '3D Terrain Ahead: <b>' + (v.slope_status || 'flat') + '</b> (' + slopeDeg + ' deg, dY=' + (v.elev_ahead_m || 0).toFixed(1) + 'm)<br>' +
-                'Speed: ' + (v.speed || 0).toFixed(1) + ' m/s | Gun Pitch: ' + pitchDeg + ' deg<br>' +
-                '3D Sight: ' + sightStatus + '<br>' +
-                'Front/Rear Clear: ' + (v.c_dist || 0).toFixed(1) + 'm / ' + (v.rear_clear_dist || 0).toFixed(1) + 'm | Bias: <span style="color:#38bdf8">' + (v.steer_bias || 0) + '</span>';
-        }
-
-        function bakeWorldCanvas() {
-            worldCtx.fillStyle = '#0c0f14';
-            worldCtx.fillRect(0, 0, WORLD_TEX_SIZE, WORLD_TEX_SIZE);
-
-            const minX = bounds[0], minZ = bounds[1], maxX = bounds[2], maxZ = bounds[3];
-            const worldW = Math.max(100, maxX - minX);
-            const worldH = Math.max(100, maxZ - minZ);
-            const tScaleX = WORLD_TEX_SIZE / worldW;
-            const tScaleZ = WORLD_TEX_SIZE / worldH;
-            const w2t = (wx, wz) => [(wx - minX) * tScaleX, (maxZ - wz) * tScaleZ];
-
-            const stepX = worldW / 10.0;
-            const stepZ = worldH / 10.0;
-            const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K'];
-
-            worldCtx.strokeStyle = 'rgba(255, 255, 255, 0.07)';
-            worldCtx.lineWidth = 1.5;
-            worldCtx.font = '22px monospace';
-            worldCtx.fillStyle = 'rgba(255, 255, 255, 0.26)';
-
-            for (let i = 0; i <= 10; i++) {
-                const [x1, y1] = w2t(minX + i * stepX, minZ);
-                const [x2, y2] = w2t(minX + i * stepX, maxZ);
-                worldCtx.beginPath(); worldCtx.moveTo(x1, y1); worldCtx.lineTo(x2, y2); worldCtx.stroke();
-                if (i < 10) worldCtx.fillText((i + 1).toString(), (x1 + x2) / 2 - 8, WORLD_TEX_SIZE - 12);
-
-                const [gx1, gy1] = w2t(minX, minZ + i * stepZ);
-                const [gx2, gy2] = w2t(maxX, minZ + i * stepZ);
-                worldCtx.beginPath(); worldCtx.moveTo(gx1, gy1); worldCtx.lineTo(gx2, gy2); worldCtx.stroke();
-                if (i < 10) worldCtx.fillText(letters[9 - i], 12, (gy1 + gy2) / 2 + 8);
-            }
-
-            if (opts.destr) {
-                worldCtx.fillStyle = 'rgba(217, 119, 6, 0.22)';
-                worldCtx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
-                worldCtx.lineWidth = 1.2;
-                for (let i = 0; i < destrProps.length; i++) {
-                    const obb = destrProps[i];
-                    const [tx, ty] = w2t(obb[0], obb[1]);
-                    const w = obb[2] * 2 * tScaleX;
-                    const l = obb[3] * 2 * tScaleZ;
-                    worldCtx.save();
-                    worldCtx.translate(tx, ty);
-                    worldCtx.rotate(obb[4]);
-                    worldCtx.fillRect(-w / 2, -l / 2, w, l);
-                    worldCtx.strokeRect(-w / 2, -l / 2, w, l);
-                    worldCtx.restore();
-                }
-            }
-
-            if (opts.buildings) {
-                for (let i = 0; i < solidBuildings.length; i++) {
-                    const obb = solidBuildings[i];
-                    const [tx, ty] = w2t(obb[0], obb[1]);
-                    const w = obb[2] * 2 * tScaleX;
-                    const l = obb[3] * 2 * tScaleZ;
-                    const hMeters = (obb.length >= 7) ? Math.max(2.0, Math.min(30.0, obb[6] - obb[5])) : 8.0;
-                    const roofOff = Math.min(14.0, hMeters * 0.22 * tScaleX);
-
-                    worldCtx.save();
-                    worldCtx.translate(tx, ty);
-                    worldCtx.rotate(obb[4]);
-                    worldCtx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-                    worldCtx.fillRect(-w / 2 + roofOff * 0.5, -l / 2 + roofOff * 0.5, w, l);
-                    worldCtx.fillStyle = 'rgba(38, 56, 84, 0.92)';
-                    worldCtx.strokeStyle = '#38bdf8';
-                    worldCtx.lineWidth = 1.6;
-                    worldCtx.fillRect(-w / 2 - roofOff * 0.3, -l / 2 - roofOff * 0.3, w, l);
-                    worldCtx.strokeRect(-w / 2 - roofOff * 0.3, -l / 2 - roofOff * 0.3, w, l);
-                    worldCtx.restore();
-                }
-            }
-            worldDirty = false;
+                'Команда: ' + (v.team === 1 ? '<span style="color:#22c55e">Союзники (1)</span>' : '<span style="color:#ef4444">Противник (2)</span>') + ' | Класс: <b>' + (v.class || 'Tank') + '</b><br>' +
+                'Режим ИИ: <span style="color:#38bdf8;font-weight:700">' + (v.mode || 'route') + '</span>' + (v.route_id ? ' | Фланг: <span style="color:#fbbf24">' + v.route_id + '</span>' : '') + '<br>' +
+                (v.tactic_reason ? 'Решение: <span style="color:#e879f9">' + v.tactic_reason + '</span><br>' : '') +
+                (v.action_desc ? 'Манёвр: <span style="color:#4ade80">' + v.action_desc + '</span><br>' : '') +
+                'HP: <b>' + (v.hp || 0) + ' / ' + (v.max_hp || 0) + '</b> (' + Math.round((v.hp / (v.max_hp || 1)) * 100) + '%)<br>' +
+                '3D Коорд: (' + v.x.toFixed(1) + ', <b>' + (v.y || 0).toFixed(1) + 'м</b>, ' + v.z.toFixed(1) + ')<br>' +
+                'Рельеф по курсу: <b>' + (v.slope_status || 'flat') + '</b> (' + slopeDeg + '°, dY=' + (v.elev_ahead_m || 0).toFixed(1) + 'м)<br>' +
+                'Скорость: ' + (v.speed || 0).toFixed(1) + ' м/с | Ствол: ' + pitchDeg + '°<br>' +
+                'Прицел: ' + sightStatus;
         }
 
         function lerpAngle(a, b, t) {
@@ -1506,284 +2117,342 @@ VIEWER_HTML = """<!DOCTYPE html>
             return a + d * t;
         }
 
-        let lastFrameTime = performance.now();
-        let frameCount = 0;
-        let fpsTimer = 0;
+        let lastFrameTime = performance.now(), frameCount = 0, fpsTimer = 0;
 
         function render() {
             const now = performance.now();
             const dt = Math.min(0.1, (now - lastFrameTime) / 1000);
             lastFrameTime = now;
-            frameCount++;
-            fpsTimer += dt;
+            frameCount++; fpsTimer += dt;
             if (fpsTimer >= 0.5) {
                 document.getElementById('fps-val').innerText = Math.round(frameCount / fpsTimer);
-                frameCount = 0;
-                fpsTimer = 0;
+                frameCount = 0; fpsTimer = 0;
             }
 
-            if (worldDirty) bakeWorldCanvas();
-
-            // Smooth 60 FPS pose interpolation
             const blend = Math.min(1.0, dt * 11.0);
             for (let i = 0; i < vehicles.length; i++) {
                 const v = vehicles[i];
                 let p = interpPose.get(v.id);
                 if (!p || Math.hypot(v.x - p.x, v.z - p.z) > 35.0) {
-                    p = { x: v.x, z: v.z, yaw: v.yaw || 0, tyaw: v.turret_yaw || 0 };
+                    p = { x: v.x, y: v.y || sampleY(v.x, v.z), z: v.z, yaw: v.yaw || 0, tyaw: v.turret_yaw || 0 };
                     interpPose.set(v.id, p);
                 } else {
                     p.x += (v.x - p.x) * blend;
                     p.z += (v.z - p.z) * blend;
+                    p.y += ((v.y || sampleY(p.x, p.z)) - p.y) * blend;
                     p.yaw = lerpAngle(p.yaw, v.yaw || 0, blend);
                     p.tyaw = lerpAngle(p.tyaw, v.turret_yaw || 0, blend);
                 }
             }
 
             if (selectedVehicleId !== null) {
-                const sel = vehMap.get(selectedVehicleId);
                 const sp = interpPose.get(selectedVehicleId);
-                if (sel && sp) {
-                    const targetPanX = width / 2 - sp.x * scale;
-                    const targetPanY = height / 2 + sp.z * scale;
-                    panX += (targetPanX - panX) * 0.16;
-                    panY += (targetPanY - panY) * 0.16;
+                if (sp) {
+                    if (is3D) {
+                        camTx += (sp.x - camTx) * 0.15;
+                        camTz += (sp.z - camTz) * 0.15;
+                        camTy += (sp.y - camTy) * 0.15;
+                    } else {
+                        panX2D += ((width * 0.5 - sp.x * scale2D) - panX2D) * 0.15;
+                        panY2D += ((height * 0.5 + sp.z * scale2D) - panY2D) * 0.15;
+                    }
                 }
             }
 
-            // Clear & blit pre-rendered world texture in a single GPU drawImage operation!
-            ctx.fillStyle = '#0c0f14';
+            updateCam();
+            ctx.fillStyle = '#070b10';
             ctx.fillRect(0, 0, width, height);
-            const [tlX, tlY] = w2s(bounds[0], bounds[3]);
-            const [brX, brY] = w2s(bounds[2], bounds[1]);
-            ctx.drawImage(worldCanvas, tlX, tlY, brX - tlX, brY - tlY);
 
-            // Batch-render 16-ray 360 whiskers across all alive vehicles in 3 single path strokes!
-            if (opts.whiskers) {
-                ctx.lineWidth = 0.95;
-                ctx.strokeStyle = 'rgba(56, 189, 248, 0.26)';
-                ctx.beginPath();
-                for (let i = 0; i < vehicles.length; i++) {
-                    const v = vehicles[i];
-                    if (v.is_alive === false || !v.rays_16) continue;
-                    const p = interpPose.get(v.id) || v;
-                    const [sx, sy] = w2s(p.x, p.z);
-                    if (sx < -80 || sx > width + 80 || sy < -80 || sy > height + 80) continue;
-                    const yw = p.yaw || 0;
-                    for (let ri = 0; ri < 16; ri++) {
-                        const rItem = v.rays_16[ri];
-                        if (rItem[2] !== 0) continue;
-                        const rayYaw = yw + ri * (Math.PI / 8.0);
-                        const rLen = rItem[0] * scale;
-                        ctx.moveTo(sx, sy);
-                        ctx.lineTo(sx + Math.sin(rayYaw) * rLen, sy - Math.cos(rayYaw) * rLen);
-                    }
-                }
-                ctx.stroke();
+            if (opts.tex && texReady && !is3D) {
+                const [tlX, tlY] = project3D(bounds[0], 0, bounds[3]);
+                const [brX, brY] = project3D(bounds[2], 0, bounds[1]);
+                ctx.globalAlpha = 0.78;
+                ctx.drawImage(texCanvas, tlX, tlY, brX - tlX, brY - tlY);
+                ctx.globalAlpha = 1.0;
+            }
 
-                ctx.lineWidth = 1.3;
-                ctx.strokeStyle = 'rgba(249, 115, 22, 0.72)';
+            // 1. 3D Terrain Elevation Wireframe
+            if (opts.grid3d && terrainData && terrainData.heights_dm) {
+                const tw = terrainData.w, th = terrainData.h, ox = terrainData.ox, oz = terrainData.oz, cs = terrainData.cs;
+                const hdm = terrainData.heights_dm, fls = terrainData.flags;
+                ctx.lineWidth = 0.75;
+                ctx.strokeStyle = 'rgba(16, 185, 129, 0.15)';
                 ctx.beginPath();
-                for (let i = 0; i < vehicles.length; i++) {
-                    const v = vehicles[i];
-                    if (v.is_alive === false || !v.rays_16) continue;
-                    const p = interpPose.get(v.id) || v;
-                    const [sx, sy] = w2s(p.x, p.z);
-                    if (sx < -80 || sx > width + 80 || sy < -80 || sy > height + 80) continue;
-                    const yw = p.yaw || 0;
-                    for (let ri = 0; ri < 16; ri++) {
-                        const rItem = v.rays_16[ri];
-                        if (rItem[2] !== 3) continue;
-                        const rayYaw = yw + ri * (Math.PI / 8.0);
-                        const rLen = rItem[0] * scale;
-                        ctx.moveTo(sx, sy);
-                        ctx.lineTo(sx + Math.sin(rayYaw) * rLen, sy - Math.cos(rayYaw) * rLen);
-                    }
-                }
-                ctx.stroke();
-
-                ctx.lineWidth = 1.55;
-                ctx.strokeStyle = 'rgba(239, 68, 68, 0.88)';
-                ctx.beginPath();
-                for (let i = 0; i < vehicles.length; i++) {
-                    const v = vehicles[i];
-                    if (v.is_alive === false || !v.rays_16) continue;
-                    const p = interpPose.get(v.id) || v;
-                    const [sx, sy] = w2s(p.x, p.z);
-                    if (sx < -80 || sx > width + 80 || sy < -80 || sy > height + 80) continue;
-                    const yw = p.yaw || 0;
-                    for (let ri = 0; ri < 16; ri++) {
-                        const rItem = v.rays_16[ri];
-                        if (rItem[2] !== 1 && rItem[2] !== 2) continue;
-                        const rayYaw = yw + ri * (Math.PI / 8.0);
-                        const rLen = rItem[0] * scale;
-                        ctx.moveTo(sx, sy);
-                        ctx.lineTo(sx + Math.sin(rayYaw) * rLen, sy - Math.cos(rayYaw) * rLen);
+                const stride = (camDist > 480 && is3D) ? 2 : 1;
+                for (let gz = 0; gz < th - stride; gz += stride) {
+                    const wz = oz + gz * cs, wz2 = oz + (gz + stride) * cs;
+                    const r0 = gz * tw, r1 = (gz + stride) * tw;
+                    for (let gx = 0; gx < tw - stride; gx += stride) {
+                        if (fls[r0 + gx] === 0) continue;
+                        const wx = ox + gx * cs;
+                        const p0 = project3D(wx, hdm[r0 + gx] * 0.1, wz);
+                        if (!p0 || p0[0] < -40 || p0[0] > width + 40 || p0[1] < -40 || p0[1] > height + 40) continue;
+                        const pR = project3D(wx + cs * stride, hdm[r0 + gx + stride] * 0.1, wz);
+                        const pU = project3D(wx, hdm[r1 + gx] * 0.1, wz2);
+                        if (pR) { ctx.moveTo(p0[0], p0[1]); ctx.lineTo(pR[0], pR[1]); }
+                        if (pU) { ctx.moveTo(p0[0], p0[1]); ctx.lineTo(pU[0], pU[1]); }
                     }
                 }
                 ctx.stroke();
             }
 
-            // Draw tanks, live 3D paths, and sight rays
+            // 2. Prebaked Tactical Corridors (faint background reference)
+            if (opts.plans && routesData.length > 0) {
+                for (let i = 0; i < routesData.length; i++) {
+                    const rt = routesData[i];
+                    const pts = rt.pts;
+                    if (!pts || pts.length < 2) continue;
+                    ctx.strokeStyle = (rt.team === 1) ? 'rgba(34, 197, 94, 0.24)' : 'rgba(239, 68, 68, 0.24)';
+                    ctx.lineWidth = 1.4;
+                    ctx.beginPath();
+                    let st = false;
+                    for (let j = 0; j < pts.length; j++) {
+                        const pr = project3D(pts[j][0], pts[j][1] + 0.6, pts[j][2]);
+                        if (!pr) continue;
+                        if (!st) { ctx.moveTo(pr[0], pr[1]); st = true; }
+                        else ctx.lineTo(pr[0], pr[1]);
+                    }
+                    ctx.stroke();
+                }
+            }
+
+            // 3. All 4 Classes of 3D Low-Poly Models (0=Indestructible, 3=Impassable Destructible, 2=Climbable Rubble/Ramps, 1=Passable Destructible)
+            for (let i = 0; i < allObbs.length; i++) {
+                const o = allObbs[i];
+                const fl = o[7];
+                if (fl === 0 && !opts.buildings) continue;
+                if (fl === 3 && !opts.impDestr) continue;
+                if (fl === 2 && !opts.rubble) continue;
+                if (fl === 1 && !opts.destr) continue;
+                drawLowPolyModel(o);
+            }
+
+            // 3b. Render Tactical Firing Positions, Climbable Ramps, and Window Embrasures (sized to tank hull/gun!)
+            if (opts.pockets && pocketsData.length > 0) {
+                for (let i = 0; i < pocketsData.length; i++) {
+                    const pk = pocketsData[i];
+                    const sx = pk[0], sy = pk[1], sz = pk[2], kind = pk[3];
+                    const kx = (pk.length >= 7) ? pk[4] : sx;
+                    const ky = (pk.length >= 7) ? pk[5] : sy;
+                    const kz = (pk.length >= 7) ? pk[6] : sz;
+                    const pS = project3D(sx, sy + 1.2, sz);
+                    const pK = project3D(kx, ky + 1.4, kz);
+                    if (!pS || pS[0] < 0 || pS[0] > width || pS[1] < 0 || pS[1] > height) continue;
+                    if (kind === 3) {
+                        // Window / Wall Breach Firing Position (magenta diamond + peek line)
+                        ctx.fillStyle = '#d946ef';
+                        ctx.fillRect(pS[0] - 3, pS[1] - 3, 6, 6);
+                        if (pK) {
+                            ctx.strokeStyle = 'rgba(217, 70, 239, 0.80)';
+                            ctx.lineWidth = 1.4;
+                            ctx.beginPath(); ctx.moveTo(pS[0], pS[1]); ctx.lineTo(pK[0], pK[1]); ctx.stroke();
+                        }
+                    } else if (kind === 2) {
+                        // Climbable Rubble / Ramp Position (lime marker)
+                        ctx.fillStyle = '#a3e635';
+                        ctx.fillRect(pS[0] - 2.5, pS[1] - 2.5, 5, 5);
+                    } else {
+                        // Corner Peek Position (cyan dot)
+                        ctx.fillStyle = 'rgba(56, 189, 248, 0.65)';
+                        ctx.fillRect(pS[0] - 2, pS[1] - 2, 4, 4);
+                    }
+                }
+            }
+
+            // 4. Live Vehicles, 16-Ray 360° Hull Whiskers, Live A* Paths, and 3D Sightlines
             for (let i = 0; i < vehicles.length; i++) {
                 const v = vehicles[i];
-                if (v.is_alive !== false) drawTankBox(v);
-            }
-            requestAnimationFrame(render);
-        }
+                if (v.is_alive === false) continue;
+                const p = interpPose.get(v.id) || v;
+                const vy = (p.y !== undefined) ? p.y : sampleY(p.x, p.z);
+                const c0 = project3D(p.x, vy + 1.0, p.z);
+                if (!c0) continue;
 
-        function drawTankBox(v) {
-            const p = interpPose.get(v.id) || v;
-            const [sx, sy] = w2s(p.x, p.z);
-            if (sx < -120 || sx > width + 120 || sy < -120 || sy > height + 120) return;
-            const yaw = p.yaw || 0;
-            const aimYaw = yaw + (p.tyaw || 0);
-            const isPlayer = v.is_player;
-            const isAlly = v.team === 1;
-            const color = isPlayer ? '#eab308' : (isAlly ? '#22c55e' : '#ef4444');
-            const isSelected = (v.id == selectedVehicleId);
+                const isP = v.is_player;
+                const isA = (v.team === 1);
+                const col = isP ? '#eab308' : (isA ? '#22c55e' : '#ef4444');
 
-            const hullL = 6.4 * scale;
-            const hullW = 3.2 * scale;
-
-            if (opts.plans && v.plan_pts && v.plan_pts.length > 0) {
-                ctx.save();
-                const isOrbit = (v.mode === 'circle_of_death' || v.mode === 'flank' || v.mode === 'wolfpack_encircle' || v.mode === 'punish_push');
-                ctx.strokeStyle = isOrbit ? (isAlly ? '#f43f5e' : '#fb923c') : (isAlly ? 'rgba(16, 185, 129, 0.82)' : 'rgba(248, 113, 113, 0.82)');
-                ctx.lineWidth = isOrbit ? 2.2 : 1.6;
-                if (!isOrbit) ctx.setLineDash([5, 4]);
-                ctx.beginPath();
-                ctx.moveTo(sx, sy);
-                for (let pi = 0; pi < v.plan_pts.length; pi++) {
-                    const [px, py] = w2s(v.plan_pts[pi][0], v.plan_pts[pi][1]);
-                    ctx.lineTo(px, py);
-                }
-                ctx.stroke();
-                ctx.setLineDash([]);
-                for (let pi = 0; pi < v.plan_pts.length; pi++) {
-                    const [px, py] = w2s(v.plan_pts[pi][0], v.plan_pts[pi][1]);
-                    ctx.fillStyle = isOrbit ? '#f43f5e' : '#38bdf8';
+                // Live A* Path (plan_pts)
+                if (opts.plans && v.plan_pts && v.plan_pts.length > 0) {
+                    ctx.strokeStyle = isP ? '#fde047' : (isA ? 'rgba(52, 211, 153, 0.90)' : 'rgba(251, 113, 133, 0.90)');
+                    ctx.lineWidth = 2.1;
                     ctx.beginPath();
-                    ctx.arc(px, py, isOrbit ? 3.2 : 2.3, 0, Math.PI * 2);
-                    ctx.fill();
-                }
-                ctx.restore();
-            }
-
-            if (opts.aim && v.target_id) {
-                const tgt = vehMap.get(v.target_id);
-                if (tgt && tgt.is_alive !== false) {
-                    const tp = interpPose.get(tgt.id) || tgt;
-                    const [tx, ty] = w2s(tp.x, tp.z);
-                    const losClear = v.los_clear !== false;
-                    ctx.save();
-                    if (v.los_hit_pt && !losClear) {
-                        const [hx, hy] = w2s(v.los_hit_pt[0], v.los_hit_pt[1]);
-                        ctx.lineWidth = 1.8;
-                        ctx.strokeStyle = '#00e5ff';
-                        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(hx, hy); ctx.stroke();
-
-                        ctx.lineWidth = 1.2;
-                        ctx.strokeStyle = '#f97316';
-                        ctx.setLineDash([4, 4]);
-                        ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(tx, ty); ctx.stroke();
-
-                        ctx.strokeStyle = '#ef4444';
-                        ctx.lineWidth = 2.0;
-                        ctx.setLineDash([]);
-                        ctx.beginPath();
-                        ctx.moveTo(hx - 4, hy - 4); ctx.lineTo(hx + 4, hy + 4);
-                        ctx.moveTo(hx + 4, hy - 4); ctx.lineTo(hx - 4, hy + 4);
-                        ctx.stroke();
-                    } else {
-                        ctx.lineWidth = 1.8;
-                        ctx.strokeStyle = v.los_window ? '#a855f7' : '#00e5ff';
-                        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tx, ty); ctx.stroke();
+                    ctx.moveTo(c0[0], c0[1]);
+                    for (let pi = 0; pi < v.plan_pts.length; pi++) {
+                        const wp = v.plan_pts[pi];
+                        const wy = (wp.length >= 3) ? wp[2] : sampleY(wp[0], wp[1]);
+                        const pr = project3D(wp[0], wy + 0.8, wp[1]);
+                        if (pr) ctx.lineTo(pr[0], pr[1]);
                     }
-                    ctx.restore();
+                    ctx.stroke();
+                }
+
+                // 16-Ray 360° Hull Vision Fan
+                if (opts.whiskers && v.rays_16) {
+                    for (let ri = 0; ri < 16; ri++) {
+                        const rItem = v.rays_16[ri];
+                        const rLen = rItem[0];
+                        const rCode = rItem[2];
+                        const ang = (p.yaw || 0) + ri * (Math.PI / 8.0);
+                        const ex = p.x + Math.sin(ang) * rLen;
+                        const ez = p.z + Math.cos(ang) * rLen;
+                        const ey = sampleY(ex, ez) + 0.9;
+                        const p1 = project3D(ex, ey, ez);
+                        if (!p1) continue;
+                        ctx.strokeStyle = (rCode === 1 || rCode === 2) ? 'rgba(239, 68, 68, 0.88)' : (rCode === 3 ? 'rgba(249, 115, 22, 0.78)' : 'rgba(56, 189, 248, 0.28)');
+                        ctx.lineWidth = (rCode !== 0) ? 1.5 : 0.9;
+                        ctx.beginPath(); ctx.moveTo(c0[0], c0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+                    }
+                }
+
+                // 3D Line of Sight (LOS) to Target
+                if (opts.aim && v.target_id) {
+                    const tgt = vehMap.get(v.target_id);
+                    if (tgt && tgt.is_alive !== false) {
+                        const tp = interpPose.get(tgt.id) || tgt;
+                        const ty = (tp.y !== undefined) ? tp.y : sampleY(tp.x, tp.z);
+                        const tPr = project3D(tp.x, ty + 1.45, tp.z);
+                        if (tPr) {
+                            ctx.strokeStyle = v.los_clear ? (v.los_window ? '#d946ef' : '#00e5ff') : 'rgba(249, 115, 22, 0.65)';
+                            ctx.lineWidth = v.los_clear ? 1.9 : 1.2;
+                            ctx.beginPath(); ctx.moveTo(c0[0], c0[1]); ctx.lineTo(tPr[0], tPr[1]); ctx.stroke();
+                        }
+                    }
+                }
+
+                // 3D Tank Hull + Turret Gun Barrel
+                drawLowPolyModel([p.x, p.z, 1.7, 3.3, p.yaw || 0, vy, vy + 1.65, isP ? 2 : 0]);
+                const aimYaw = (p.yaw || 0) + (p.tyaw || 0);
+                const gunEnd = project3D(p.x + Math.sin(aimYaw) * 5.2, vy + 1.85, p.z + Math.cos(aimYaw) * 5.2);
+                const gunStart = project3D(p.x, vy + 1.85, p.z);
+                if (gunStart && gunEnd) {
+                    ctx.strokeStyle = col;
+                    ctx.lineWidth = 2.4;
+                    ctx.beginPath(); ctx.moveTo(gunStart[0], gunStart[1]); ctx.lineTo(gunEnd[0], gunEnd[1]); ctx.stroke();
+                }
+
+                const lblPr = project3D(p.x, vy + 3.6, p.z);
+                if (lblPr) {
+                    ctx.font = '600 10.5px -apple-system, sans-serif';
+                    ctx.fillStyle = col;
+                    ctx.textAlign = 'center';
+                    ctx.fillText((v.name || 'Bot') + ' [' + (v.mode || 'route') + ']', lblPr[0], lblPr[1]);
                 }
             }
 
-            ctx.save();
-            ctx.translate(sx, sy);
-            ctx.rotate(yaw);
-            if (isSelected) {
-                ctx.strokeStyle = '#38bdf8';
-                ctx.lineWidth = 2.5;
-                ctx.strokeRect(-hullW / 2 - 4, -hullL / 2 - 4, hullW + 8, hullL + 8);
-            }
-            ctx.fillStyle = isPlayer ? '#78350f' : (isAlly ? '#064e3b' : '#7f1d1d');
-            ctx.strokeStyle = color;
-            ctx.lineWidth = 2.0;
-            ctx.fillRect(-hullW / 2, -hullL / 2, hullW, hullL);
-            ctx.strokeRect(-hullW / 2, -hullL / 2, hullW, hullL);
-            ctx.restore();
-
-            ctx.save();
-            const gx = sx + Math.sin(aimYaw) * (hullL * 0.95);
-            const gy = sy - Math.cos(aimYaw) * (hullL * 0.95);
-            ctx.strokeStyle = '#e2e8f0';
-            ctx.lineWidth = 2.6;
-            ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(gx, gy); ctx.stroke();
-            ctx.fillStyle = color;
-            ctx.beginPath(); ctx.arc(sx, sy, hullW * 0.36, 0, Math.PI * 2); ctx.fill();
-            ctx.restore();
-
-            if (scale > 0.35) {
-                const hpPct = Math.max(0, Math.min(1, (v.hp || 100) / (v.max_hp || 100)));
-                ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-                ctx.fillRect(sx - 18, sy - hullL / 2 - 12, 36, 4);
-                ctx.fillStyle = color;
-                ctx.fillRect(sx - 18, sy - hullL / 2 - 12, 36 * hpPct, 4);
-
-                ctx.font = '10px -apple-system, sans-serif';
-                ctx.fillStyle = '#f1f5f9';
-                ctx.textAlign = 'center';
-                ctx.fillText((v.name || 'Bot') + ' [' + (v.mode || 'route') + ']', sx, sy - hullL / 2 - 15);
-            }
+            requestAnimationFrame(render);
         }
 
         async function loadMapGeom(mapName) {
             try {
-                const res = await fetch('/map_geom');
+                const res = await fetch('/map_geom?map=' + encodeURIComponent(mapName));
                 const data = await res.json();
                 loadedMapName = data.map || mapName;
                 bounds = data.bounds || [-500, -500, 500, 500];
-                const allObbs = data.buildings || [];
-                solidBuildings = allObbs.filter(o => o.length < 8 || o[7] === 0);
-                destrProps = allObbs.filter(o => o.length >= 8 && o[7] === 1);
-                document.getElementById('bld-count').innerText = solidBuildings.length;
-                document.getElementById('destr-count').innerText = destrProps.length;
-                worldDirty = true;
+                allObbs = data.buildings || [];
+                terrainData = data.terrain || null;
+                rubblePts = data.rubble_pts || [];
+                pocketsData = data.pockets || [];
+                routesData = data.routes || [];
+
+                const feat = getMapFeat(loadedMapName);
+                document.getElementById('map-name').innerText = loadedMapName + ' (' + feat.title + ')';
+                document.getElementById('leg-c0').innerText = feat.c0;
+                document.getElementById('leg-c3').innerText = feat.c3;
+                document.getElementById('leg-c2').innerText = feat.c2;
+                document.getElementById('leg-c1').innerText = feat.c1;
+
+                document.getElementById('bld-count').innerText = allObbs.filter(o => o[7] === 0).length;
+                document.getElementById('imp-destr-count').innerText = allObbs.filter(o => o[7] === 3).length;
+                document.getElementById('pass-destr-count').innerText = allObbs.filter(o => o[7] === 1).length;
+                document.getElementById('rubble-count').innerText = allObbs.filter(o => o[7] === 2).length + rubblePts.length;
+                document.getElementById('win-count').innerText = pocketsData.length;
+
+                mapImg = null;
+                const img = new Image();
+                img.onload = () => { mapImg = img; bakeUnderlayTexture(); };
+                img.onerror = () => { bakeUnderlayTexture(); };
+                img.src = '/map_tex?map=' + encodeURIComponent(loadedMapName);
+                bakeUnderlayTexture();
                 resetView();
             } catch (e) {}
         }
 
-        async function fetchState() {
+        async function pollState() {
             try {
                 const res = await fetch('/state');
                 const data = await res.json();
-                const mName = data.map || 'Standby';
-                document.getElementById('map-name').innerText = mName;
-                if (mName !== 'Standby' && mName !== loadedMapName) {
-                    await loadMapGeom(mName);
+                if (data.map && data.map !== 'Standby' && data.map !== loadedMapName) {
+                    await loadMapGeom(data.map);
                 }
                 vehicles = data.vehicles || [];
                 vehMap.clear();
-                for (let i = 0; i < vehicles.length; i++) {
-                    vehMap.set(vehicles[i].id, vehicles[i]);
-                }
+                for (let i = 0; i < vehicles.length; i++) vehMap.set(vehicles[i].id, vehicles[i]);
                 document.getElementById('bot-count').innerText = vehicles.length;
-                if (selectedVehicleId !== null) {
+                if (selectedVehicleId !== null && vehMap.has(selectedVehicleId)) {
                     updateInspector(vehMap.get(selectedVehicleId));
                 }
             } catch (e) {}
-            setTimeout(fetchState, 180);
+            setTimeout(pollState, 90);
         }
 
-        fetchState();
-        requestAnimationFrame(render);
+        loadMapGeom('__MAP_NAME__').then(() => {
+            requestAnimationFrame(render);
+            pollState();
+        });
     </script>
 </body>
 </html>
 """
+
+
+_SUBENGINE_CHAT_OUTBOX = []
+
+
+def queue_chat(vid, text='', common=False, event='?', target=None):
+    """Queue an outgoing bot chat message or tactical radio callout from the subengine."""
+    global _SUBENGINE_CHAT_OUTBOX
+    try:
+        _SUBENGINE_CHAT_OUTBOX.append({
+            'vid': int(vid),
+            'text': str(text) if text else '',
+            'common': bool(common),
+            'event': str(event),
+            'target': target
+        })
+    except Exception:
+        pass
+
+
+def poll_chat():
+    """Poll and flush all pending outgoing chat messages to the client."""
+    global _SUBENGINE_CHAT_OUTBOX
+    if not _SUBENGINE_CHAT_OUTBOX:
+        return ()
+    try:
+        out = list(_SUBENGINE_CHAT_OUTBOX)
+        _SUBENGINE_CHAT_OUTBOX = []
+        return out
+    except Exception:
+        return ()
+
+
+def clear_caches():
+    """Flush subengine collision, LOS, and raycast caches between battles."""
+    global _LOS_CACHE, _WHISKER_STATIC_CACHE, _FAST_OBB_CACHE, _MAP_TEX_CACHE, _SUBENGINE_CHAT_OUTBOX
+    try:
+        _SUBENGINE_CHAT_OUTBOX = []
+    except Exception:
+        pass
+    try:
+        if isinstance(_LOS_CACHE, dict):
+            _LOS_CACHE.clear()
+        if isinstance(_WHISKER_STATIC_CACHE, dict):
+            _WHISKER_STATIC_CACHE.clear()
+        if isinstance(_MAP_TEX_CACHE, dict):
+            _MAP_TEX_CACHE.clear()
+        _FAST_OBB_CACHE[0] = None
+        _FAST_OBB_CACHE[1] = None
+        _FAST_OBB_CACHE[2] = ()
+    except Exception:
+        pass

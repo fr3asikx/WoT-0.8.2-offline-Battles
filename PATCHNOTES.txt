@@ -1,0 +1,162 @@
+PATCH NOTES
+Offline Battles 2.2 for World of Tanks 0.8.2
+As of 22 December 2026
+Compared with 2.1 beta 1 (2 November 2026)
+
+
+======================================================================
+PART 1: CHANGES FROM 21 AND 22 DECEMBER 2026
+======================================================================
+
+NEW: CAREER MODE
+
+- The login page now offers two servers. On "W.o.T OB2.0 CBT" everything
+  is unlocked, as before. On "W.o.T OB2.0 Career" you start at tier 1
+  and work your way up.
+- You start with the five regular tier 1 tanks, 6,000 credits and
+  500 gold.
+- Tanks and modules are researched with experience and bought with
+  credits. If a tank does not have enough experience, free experience is
+  used as well. Tanks and items can also be sold.
+- Every battle earns experience, free experience and credits. Repairs
+  are deducted. Rewards are about a quarter of those on the CBT server,
+  so progress takes time.
+- Gold can be spent on gold items or a premium account, or exchanged for
+  credits.
+- The career has its own save. It is kept even if you log in with a
+  different nickname, and it never touches the save of the CBT server.
+
+Crews in the career
+
+- Crews are fully trained (100%) and start with enough experience for
+  exactly one skill.
+- After each battle every crew member receives the experience earned in
+  that battle.
+
+Ammunition and consumables in the career
+
+- Ammunition and consumables have to be bought. Whatever you use in
+  battle is gone.
+- Automatic resupply is off at first. You can turn it on for each tank
+  in the Service window, separately for ammunition and consumables.
+- In battle you only have the consumables you fitted in the garage.
+
+Leaving a battle early in the career
+
+- Leaving a battle is no longer an automatic defeat. The outcome is
+  calculated from how strong both teams still are at that moment.
+- The tank stays "In battle" for 1 to 7 minutes and cannot be used
+  during that time. The result and the rewards arrive afterwards.
+- If you close the game in the meantime, the rewards are credited the
+  next time you log in to the career.
+
+
+FIXED (BOTH SERVERS)
+
+- Modules bought on the research page can now be mounted there with a
+  right click, and the check mark appears.
+- You can log out and log in again without restarting the game. Before,
+  you were sent straight back to the login page, and after a battle no
+  login was possible at all.
+- The server list stays complete after a battle. Before, the CBT server
+  disappeared from the list.
+- After switching servers the garage always shows the right tanks, and
+  each server remembers the tank you selected last.
+- Opening the tech tree shortly after a battle, or starting a battle
+  right after logging in, is no longer interrupted by the garage.
+- The service record is kept when you update the mod. Before, every
+  update replaced it with one that shipped with the mod. New players now
+  start with an empty one.
+
+
+CHANGED (BOTH SERVERS)
+
+- The mod no longer mounts modules on its own. Suspension, turret and
+  gun only change when you want them to. If a module does not fit, it is
+  not mounted.
+
+
+FOR DEVELOPERS
+
+- The "bot_mode_probe" setting in config.json now takes effect. Before,
+  it was always forced off.
+- Five new automated tests in the "tests" folder.
+
+
+KNOWN LIMITATIONS
+
+- The login page always preselects the CBT server.
+- The service record counts battles from both servers together.
+- There are no premium tanks in the career yet.
+- Newly bought tanks in the career always come with a free, fully
+  trained crew.
+- Selling a tank does not pay extra for its mounted modules.
+
+
+======================================================================
+PART 2: CHANGES FROM 6 AND 7 DECEMBER 2026
+(wish list, issue #3)
+======================================================================
+
+NEW: LAUNCHER (Offline_Launcher.bat)
+
+- Pick your settings from drop-down lists before starting the game, for
+  example map, mode, team sizes, bot skill and the countdown before the
+  battle.
+- It can check for and install updates, create backups, repair damaged
+  mod files and reset everything to the defaults.
+- Requires Windows 8.1 or newer.
+
+NEW: BATTLE OPTIONS
+
+- Seven ready-made scenarios, for example Prokhorovka 1943 or a fight
+  against a Maus with 21,000 hit points. You can add your own.
+- Team size can be set separately for each side, from 1 to 15 tanks.
+- Bot skill can be set separately for each side: easy, medium, hard or
+  mixed. Easy and medium are not balanced yet.
+- Experience and credits per battle can be scaled up or down.
+- Bots can carry clan tags if you want.
+
+NEW: CHAT COMMANDS IN BATTLE
+
+- /restart_ai restarts the bot AI if a bot gets stuck.
+- With the test tools turned on: /heal, /hp, /kill, /god and /modules.
+
+
+======================================================================
+CHANGED FILES
+======================================================================
+
+Part 1 (21 and 22 December)
+
+  new       offhangar/core/career.py
+  changed   mod_offhangar.py
+            (same copies in gui/mods and client_bootstrap/gui/mods)
+  changed   offhangar/mod_offhangar.py
+  changed   offhangar/offline_battle.py
+  changed   offhangar/core/paths.py
+  changed   offhangar/core/session_guards.py
+  changed   offhangar/core/state.py
+  changed   offhangar/ui/command_handlers.py
+  changed   offhangar/ui/data.py
+  new       tests/test_career.py
+  new       tests/test_career_supplies.py
+  new       tests/test_fitting_diff.py
+  new       tests/test_server_switch.py
+  new       tests/test_service_record.py
+
+Part 2 (6 and 7 December)
+
+  new       launcher/
+  new       offhangar/presets/
+  new       offhangar/core/match_options.py
+  new       tools/make_release.ps1
+  new       tests/test_match_options.py
+  new       tests/sim_bot_planner.py
+  changed   offhangar/ai/bot_ai.py
+  changed   offhangar/ai/bot_ai_v2.py
+  changed   offhangar/offline_battle.py
+  changed   offhangar/config.json
+  changed   offhangar/config_defaults.json
+  changed   offhangar/offhangar_user/config.json
+  changed   README.md

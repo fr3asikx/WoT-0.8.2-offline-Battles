@@ -638,7 +638,7 @@ def _apply(spaceID, chunkID, pos, kind, destrData, dedupKey):
 # / destroy_fragile / destroy_module below (their only callers are
 # apply_collision_damage here, the shell-impact path in offline_battle.py and one
 # more path in the same file), so this is the single place to announce it.
-# The LAN layer installs a callback once per battle; in single-process mode it
+# The NET layer installs a callback once per battle; in single-process mode it
 # stays None and nothing changes. `_SUPPRESS` is set while a REMOTE event is being
 # applied locally, otherwise every replica would re-report what it just received
 # and the event would loop forever.

@@ -28,7 +28,7 @@ Fail-safe contract
 ------------------
 Any exception anywhere in v2 returns the v1 order unchanged and is counted
 (`V2_ERR where=...` once per place, never per tick).  A director that cannot
-build capabilities (e.g. the LAN server, which registers by PROFILE and has no
+build capabilities (e.g. the NET server, which registers by PROFILE and has no
 typeDescriptor - `bot_ai.register_profile`, :1657) does not gate fire at all:
 refusing a shot for lack of data would be worse than today.
 
@@ -819,7 +819,7 @@ class BotDirectorV2(object):
 
 	def register_profile(self, bot_id, team, profile, display_name='Bot',
 			skill_tier='medium', spawn_position=None, preassigned_route_id=None, *args, **kwargs):
-		'''LAN/worker path: no typeDescriptor exists, so there is no gun geometry.
+		'''NET/worker path: no typeDescriptor exists, so there is no gun geometry.
 		Without `gun['pitchLimits']` the gate MUST NOT refuse shots - it counts
 		`no_caps` and v1's decision stands.'''
 		agent = self._inner.register_profile(bot_id, team, profile, display_name,
@@ -1165,7 +1165,9 @@ class BotDirectorV2(object):
 		ctx.profile = profile
 		personality = board.me.personality
 		ctx.personality = personality if isinstance(personality, dict) else {}
-		tier = 'hard'
+		tier = str((agent or {}).get('skill_tier') or 'hard').lower()
+		if tier not in SKILL_DEFAULTS:
+			tier = 'hard'
 		cfg = object.__getattribute__(self, '_cfg') or (False, None, 1.0)
 		ctx.skill = skill_profile(tier, cfg[1])
 		self._log_skill_once(tier, ctx.skill)

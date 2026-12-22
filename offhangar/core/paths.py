@@ -140,7 +140,7 @@ def ensure_user_dir():
 	_migrate_replays('replays_offline', REPLAYS_DIR)
 	_migrate_replays(os.path.join(_OLD_MOD_DIR, 'replays'), REPLAYS_DIR)
 
-	for stale_file in ('config.json', 'config.json.bak', 'config.json.tmp', 'manager.json'):
+	for stale_file in ('config.json.bak', 'config.json.tmp', 'manager.json'):
 		sp = os.path.join(USER_DIR, stale_file)
 		if os.path.exists(sp):
 			try:
@@ -197,12 +197,19 @@ def load_config():
 		errors.append('cannot read %s: %s' % (defaultsPath, e))
 	options = dict(defaults)
 	newKeys = []
+	if os.path.isfile(USER_CONFIG_FILE):
+		try:
+			u_cfg = _read_json(USER_CONFIG_FILE)
+			if isinstance(u_cfg, dict):
+				options.update(u_cfg)
+		except Exception as e:
+			errors.append('cannot read user config %s: %s' % (USER_CONFIG_FILE, e))
 
 	options['wreck_detach_filter'] = False
 	options['wreck_detach_after_swap'] = False
 	options['wreck_entity_model'] = True
-	options['reuse_map_space'] = True
-	options['full_space_release'] = False
+	options['reuse_map_space'] = False
+	options['full_space_release'] = True
 	options['wreck_marker_rebind'] = 'off'
 	options['wreck_freeze_mode'] = 'idle'
 	options['los_ray_budget'] = 'light'
@@ -216,7 +223,8 @@ def load_config():
 	options['gui_step_trace'] = False
 	options['wreck_step_trace'] = False
 	options['shot_trace_diag'] = False
-	options['bot_mode_probe'] = False
+	# bot_mode_probe is no longer forced off here: it only counts bot modes into
+	# python.log (default false), and the config value is the only way to turn it on.
 	options['results_system_message'] = False
 	options['hangar_push_guard'] = True
 	options['hangar_push_once'] = bool(options.get('hangar_push_once', True))

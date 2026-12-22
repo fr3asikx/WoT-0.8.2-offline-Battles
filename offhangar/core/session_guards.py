@@ -340,6 +340,14 @@ def install_stats_defaults_guard():
             # We must intercept the inner callback instead, because __onGetResponse
             # looks up the value in cache and passes it to the callback!
             def _inner_callback(resID, val, *args, **kwargs):
+                if statName in ('attrs', 'premiumExpiryTime', 'gold', 'credits', 'freeXP', 'slots', 'berths'):
+                    try:
+                        from gui.mods.offhangar.state import get_account_premium_state
+                        _pst = get_account_premium_state()
+                        if statName in _pst:
+                            val = _pst[statName]
+                    except Exception:
+                        pass
                 if val is None and statName in _DEFAULTS:
                     val = _DEFAULTS[statName]
                 if callback:
@@ -515,6 +523,9 @@ def patch_technical_maintenance():
     def _patched_populateUI(self, *args, **kwargs):
         _orig_populateUI(self, *args, **kwargs)
         try:
+            from gui.mods.offhangar import career as _career_tm
+            if _career_tm.is_active():
+                return  # a career shows its real credits and gold
             if hasattr(self, 'flashObject') and self.flashObject is not None:
                 if hasattr(self.flashObject, 'as_setCredits'):
                     self.flashObject.as_setCredits(100000000)
@@ -532,6 +543,9 @@ def patch_technical_maintenance_credits():
     def _patched_populateUI(self, *args, **kwargs):
         _orig_populateUI(self, *args, **kwargs)
         try:
+            from gui.mods.offhangar import career as _career_tm
+            if _career_tm.is_active():
+                return  # a career shows its real credits and gold
             if hasattr(self, 'uiHolder') and hasattr(self.uiHolder, 'call'):
                 self.uiHolder.call('techMaintenance.setCredits', [100000000])
                 self.uiHolder.call('techMaintenance.setGold', [1000000])

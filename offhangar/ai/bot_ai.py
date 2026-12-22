@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Deterministic strategic AI for offline/LAN bots.
+"""Deterministic strategic AI for offline bots.
 
 This module is deliberately engine-free so its decisions can be tested on a
 modern Python interpreter while the shipped client still imports it on its
@@ -274,6 +274,18 @@ def _number(value, default=0.0):
 		return result
 	except Exception:
 		return float(default)
+
+
+def agent_skill_tier(agent):
+	"""Difficulty tier of one registered bot: easy / medium / hard. An agent without
+	a usable tier is 'hard', the shipped Hardmode."""
+	try:
+		tier = str((agent or {}).get('skill_tier') or 'hard').lower()
+	except Exception:
+		return 'hard'
+	if tier in ('easy', 'medium', 'hard'):
+		return tier
+	return 'hard'
 
 
 # Authentic 2012 WoT 0.8.2 Dedicated Scout LTs (Battle Tiers up to 7-12):
@@ -1456,7 +1468,7 @@ def select_shell_index(profile, target, personality, skill_tier='medium'):
 	if not shells:
 		return 0
 	class_tag = str(profile.get('class_tag', 'mediumTank') or 'mediumTank')
-	skill = 'hard'
+	skill = agent_skill_tier({'skill_tier': skill_tier})
 	if skill == 'easy':
 		return int(shells[0].get('index', 0))
 	target_armor = max(0.0, _number(target.get('armor', 0.0), 0.0))
@@ -1628,10 +1640,15 @@ class BattleDirector(object):
 			for pk in raw_pockets:
 				try:
 					if len(pk) >= 9:
+						_k_pk = int(pk[8])
+						_min_gh = float(pk[9]) if len(pk) >= 10 else (1.15 if _k_pk == 1 else 1.25)
+						_max_hw = float(pk[10]) if len(pk) >= 11 else 4.2
+						_sill_h = float(pk[11]) if len(pk) >= 12 else (0.0 if _k_pk == 1 else 1.15)
 						pt_t = (
 							float(pk[0]), float(pk[1]), float(pk[2]),
 							float(pk[3]), float(pk[4]), float(pk[5]),
-							float(pk[6]), float(pk[7]), int(pk[8]))
+							float(pk[6]), float(pk[7]), _k_pk,
+							_min_gh, _max_hw, _sill_h)
 						clean_pockets.append(pt_t)
 						bx = int(math.floor(pt_t[0] / 32.0))
 						bz = int(math.floor(pt_t[2] / 32.0))
@@ -1820,19 +1837,30 @@ class BattleDirector(object):
 			return set()
 		candidates.sort(key=lambda item: item[0])
 		# Scale defender count by effective invaders (1, 2, 3+) and cap points:
-		if len(candidates) == 1:
-			need_n = 1
-		elif (eff_invs >= 3 or pts >= 70) and len(candidates) >= 4:
-			need_n = 4
-		elif (eff_invs >= 2 or pts >= 45) and len(candidates) >= 3:
-			need_n = 3
+		_is_dom_def = bool(threat.get('is_domination')) or (self.bases.get(1) is not None and self.bases.get(1) == self.bases.get(2))
+		if _is_dom_def:
+			# In Encounter (neutral white base), never pull the whole team into the cap circle!
+			if pts >= 75 and len(candidates) >= 3:
+				need_n = 3
+			elif (pts >= 35 or eff_invs >= 2) and len(candidates) >= 2:
+				need_n = 2
+			else:
+				need_n = 1
+			chosen = set(item[1] for item in candidates[:need_n])
 		else:
-			need_n = min(2, len(candidates))
-		chosen = set(item[1] for item in candidates[:need_n])
-		# Also include any additional ally already within 95m of the threatened base
-		for _eta, _aid, _adist in candidates[need_n:]:
-			if _adist <= 95.0 and len(chosen) < 5:
-				chosen.add(_aid)
+			if len(candidates) == 1:
+				need_n = 1
+			elif (eff_invs >= 3 or pts >= 70) and len(candidates) >= 4:
+				need_n = 4
+			elif (eff_invs >= 2 or pts >= 45) and len(candidates) >= 3:
+				need_n = 3
+			else:
+				need_n = min(2, len(candidates))
+			chosen = set(item[1] for item in candidates[:need_n])
+			# Also include any additional ally already within 95m of the threatened base
+			for _eta, _aid, _adist in candidates[need_n:]:
+				if _adist <= 95.0 and len(chosen) < 5:
+					chosen.add(_aid)
 		if chosen != prev_set:
 			_offh_ai_log_note('BASE_DEFENSE_ASSIGNED team=%d pts=%d inv=%d eff_inv=%d defenders=%s' % (
 				t_id, pts, invs, eff_invs, sorted(list(chosen))))
@@ -1865,7 +1893,9 @@ class BattleDirector(object):
 			peak_invs = int(threat.get('peak_invaders', invs) or invs)
 			peak_until = float(threat.get('peak_invaders_until', 0.0) or 0.0)
 			eff_invs = max(invs, peak_invs if now_f <= peak_until else invs)
-			rush_mode = bool(eff_invs >= 2 or pts >= 65)
+			_is_dom_ord = bool(threat.get('is_domination')) or (self.bases.get(1) is not None and self.bases.get(1) == self.bases.get(2))
+			# In Encounter (neutral white base), use standoff cover (55..95m outside circle) unless cap is critical (>= 80 pts)!
+			rush_mode = bool(pts >= 80) if _is_dom_ord else bool(eff_invs >= 2 or pts >= 65)
 			def_list = sorted(list(defenders))
 			def_idx = def_list.index(my_id) if my_id in def_list else (my_id % 4)
 			dist_to_base = math.hypot(float(position[0]) - bx, float(position[2]) - bz)
@@ -2431,7 +2461,7 @@ class BattleDirector(object):
 			bot_id, team, build_vehicle_profile(descriptor), display_name, skill_tier=skill_tier, spawn_position=spawn_position, preassigned_route_id=preassigned_route_id, prebattle_id=prebattle_id)
 
 	def register_profile(self, bot_id, team, profile, display_name='Bot', skill_tier='medium', spawn_position=None, preassigned_route_id=None, prebattle_id=0):
-		"""Register serialized profile data on either client or LAN server."""
+		"""Register serialized profile data on client."""
 		bot_id = int(bot_id)
 		agent = self.agents.get(bot_id)
 		if agent is not None:
@@ -3889,7 +3919,7 @@ class BattleDirector(object):
 			bearing = math.atan2(dx, dz)
 			turn_cost = abs(_angle_delta(bearing, hull_yaw)) / math.pi
 			range_error = abs(distance - profile['desired_range']) / max(profile['desired_range'], 50.0)
-			skill_tier = 'hard'
+			skill_tier = agent_skill_tier(agent)
 			if visible:
 				score = 100.0
 			elif age <= 6.5:
@@ -4211,7 +4241,7 @@ class BattleDirector(object):
 		class_tag = str(profile.get('class_tag', 'mediumTank'))
 		if class_tag == 'SPG':
 			return False
-		skill_tier = 'hard'
+		skill_tier = agent_skill_tier(agent)
 		if skill_tier == 'hard':
 			return True
 		if skill_tier == 'medium' or class_tag in ('mediumTank', 'lightTank'):
@@ -4280,8 +4310,8 @@ class BattleDirector(object):
 				return index
 			route_obj = agent.get('route') or {}
 			rid_sc = str(route_obj.get('id', '')).lower()
-			# Never cut corners on narrow water, cliff, bridge, valley, or gorge corridors!
-			if any(_kw in rid_sc for _kw in ('lake', 'cliff', 'bridge', 'crossing', 'ford', 'river', 'island', 'causeway', 'gorge', 'valley', 'canyon', 'marsh', 'swamp')):
+			# Never cut corners on narrow water, cliff, bridge, valley, or mountain/trail/ridge corridors!
+			if any(_kw in rid_sc for _kw in ('lake', 'cliff', 'bridge', 'crossing', 'ford', 'river', 'island', 'causeway', 'gorge', 'valley', 'canyon', 'marsh', 'swamp', 'mountain', 'hill', 'ridge', 'pass', 'trail', 'climb', 'peak', 'serpentine', 'winding', 'slope', 'switchback')):
 				return index
 			last_chk = float(agent.get('_shortcut_chk_at', -999.0) or -999.0)
 			if (float(now) - last_chk) < 1.15:
@@ -4301,6 +4331,10 @@ class BattleDirector(object):
 				cand_pt = (float(w_cand[0]), float(position[1]), float(w_cand[1]))
 				d_cand = _distance_2d(position, cand_pt)
 				if d_cand < 22.0 or d_cand > 155.0:
+					continue
+				# Never shortcut across steep mountain grade / elevation step (> 4.2m height delta)
+				_cand_gy = self._ground_height(float(w_cand[0]), float(w_cand[1]), float(position[1]))
+				if abs(_cand_gy - float(position[1])) > 4.2 or (abs(_cand_gy - float(position[1])) / max(1.0, d_cand)) > 0.22:
 					continue
 				if hasattr(grid, 'baked_open_corridor') and grid.baked_open_corridor(position, cand_pt, 2):
 					if not self._is_mountain_blocked(position, cand_pt) and not self._is_chord_impassable(position, cand_pt):
@@ -4385,7 +4419,13 @@ class BattleDirector(object):
 		# v7.2 Tactical Sub-Role Waypoint Doctrine (AT-SPG bush_sniper / assault_support_td & LT passive_bush_scout):
 		_subrole_w = agent.get('tactical_subrole', '')
 		_ctag_w = agent['profile'].get('class_tag', 'mediumTank')
-		_td_hold_bush = False
+		_fol_list_w = getattr(self, 'foliage', None) or (self.map_data.get('foliage') if isinstance(self.map_data, dict) else None) or ()
+		_in_foliage_w = any(((_fb[0] - position[0]) ** 2 + (_fb[2] - position[2]) ** 2) <= 36.0 for _fb in _fol_list_w) if _fol_list_w else False
+		# Hold ambush if in foliage bush or designated sniper waypoint:
+		_td_hold_bush = bool(
+			(_subrole_w in ('bush_sniper', 'passive_bush_scout') and index >= 2 and _in_foliage_w) or
+			(_ctag_w == 'AT-SPG' and _subrole_w == 'bush_sniper' and index >= 2 and _in_foliage_w)
+		)
 		# Dedicated scouts advance continuously along their spotting corridor until enemy contact is established;
 		# never clamp waypoint_index mid-route when contact is None (which caused mid-route stalls and 180-deg turnbacks).
 		waypoint = waypoints[index]
@@ -4557,14 +4597,29 @@ class BattleDirector(object):
 		# Himmelsdorf banana, Ruinberg/Ensk streets) during the first 105s of battle, DO NOT blindly race through
 		# into the enemy's base climb road! Hold the tactical clash zone for 22s (or while enemies are within 235m)
 		# and anchor in a nearby prebaked building corner / ridge hull-down pocket!
-		is_hold_wp = False
+		_dist_to_base_wp = _distance_2d(position, base_world)
+		_enemy_recent_h = (float(now) - float(agent.get('last_seen_enemy_at', -999.0) or -999.0)) <= 12.0
+		is_hold_wp = bool(
+			(not agent.get('_clash_hold_done') or _enemy_recent_h) and (
+				(len(waypoint) > 2 and waypoint[2]) or
+				_td_hold_bush or
+				(_subrole_w in ('bush_sniper', 'passive_bush_scout') and index >= 2 and _in_foliage_w) or
+				(_subrole_w == 'assault_support_td' and index >= 3 and _dist_to_base_wp <= 24.0)
+			)
+		)
+		if is_hold_wp and (_dist_to_base_wp <= 24.0 or _distance_2d(position, world) <= 20.0):
+			_cur_h_until = float(agent.get('wp_hold_until_%d' % index, 0.0) or 0.0)
+			if _cur_h_until <= 0.0:
+				_hold_dur = 38.0 if _subrole_w in ('bush_sniper', 'passive_bush_scout') else 18.0
+				agent['wp_hold_until_%d' % index] = float(now) + _hold_dur
+			elif float(now) >= _cur_h_until and not _enemy_recent_h:
+				agent['_clash_hold_done'] = True
 
 		# v12.2 Route Speed Control & Corner/Hazard Braking across all 33 maps:
 		# Compute upcoming turn angle at `waypoint` and proximity to water/cliff hazards so fast tanks
 		# brake smoothly before turns and never cut corners or fly off roads (like Lakeville lake_road)!
 		_turn_rad_wp = 0.0
 		_near_hazard_wp = bool(_is_narrow_water_route)
-		_dist_to_base_wp = _distance_2d(position, base_world)
 		if index + 1 < len(waypoints):
 			_nx_w = waypoints[index + 1]
 			_in_dx = float(waypoint[0]) - float(position[0])
@@ -4601,6 +4656,28 @@ class BattleDirector(object):
 		# Advance waypoint if near the target, near the base waypoint, or already past the waypoint bisector
 		_passed_wp = False
 		_hold_active = is_hold_wp and _battle_elapsed < 105.0 and now < float(agent.get('wp_hold_until_%d' % index, 0.0))
+		agent['_holding_clash_zone'] = bool(_hold_active)
+		if _hold_active:
+			_ch_key = '_clash_pocket_%d' % index
+			_ch_pk = agent.get(_ch_key)
+			if _ch_pk is None:
+				_eb_h = self.bases.get(2 if agent.get('team') == 1 else 1)
+				if index + 1 < len(waypoints):
+					_ref_ex, _ref_ez = float(waypoints[index + 1][0]), float(waypoints[index + 1][1])
+				elif _eb_h is not None:
+					_ref_ex, _ref_ez = float(_eb_h[0]), float(_eb_h[1])
+				else:
+					_ref_ex, _ref_ez = float(waypoint[0]) + dir_x * 60.0, float(waypoint[1]) + dir_z * 60.0
+				_ref_epos = (_ref_ex, float(position[1]), _ref_ez)
+				_cand_pk = self._find_tactical_pocket(agent, world, _ref_epos, max_radius=28.0)
+				if _cand_pk is not None and _cand_pk.get('stand') is not None:
+					_ch_pk = _cand_pk
+				else:
+					_ch_pk = {'stand': world, 'peek': world, 'face': _ref_epos}
+				agent[_ch_key] = _ch_pk
+			if isinstance(_ch_pk, dict) and _ch_pk.get('stand') is not None:
+				world = _ch_pk['stand']
+				agent['_clash_hold_face'] = _ch_pk.get('face')
 		_tight_corner_or_hazard = (_r_id_cur == 'lake_road' or _near_hazard_wp or _turn_rad_wp >= 0.48)
 		_pass_gate_d = 12.0 if _tight_corner_or_hazard else 32.0
 		_reach_world_d = 9.0 if _r_id_cur == 'lake_road' else (11.5 if _tight_corner_or_hazard else 18.0)
@@ -4646,7 +4723,7 @@ class BattleDirector(object):
 					if _dist_to_base_wp <= 22.0 or not self._is_chord_impassable(position, _nx_chk2):
 						_passed_wp = True
 				agent['_spin_watch_tracker'] = (index + (1 if _passed_wp else 0), float(now), float(position[0]), float(position[2]))
-		if _distance_2d(position, world) <= _reach_world_d or _dist_to_base_wp <= _reach_base_d or _passed_wp:
+		if not _hold_active and (_distance_2d(position, world) <= _reach_world_d or _dist_to_base_wp <= _reach_base_d or _passed_wp):
 			if index + 1 < len(waypoints):
 				agent['waypoint_index'] = index + 1
 				next_wp = waypoints[index + 1]
@@ -4773,7 +4850,7 @@ class BattleDirector(object):
 		if dist < 0.1:
 			return target_position
 
-		skill_tier = 'hard'
+		skill_tier = agent_skill_tier(agent)
 		tank_level = int(profile.get('level', 5) or 5)
 		has_pike = bool(profile.get('has_pike_nose', False)) and (tank_level >= 5)
 		sidescrape = bool(profile.get('sidescrape_capable', False)) and (tank_level >= 4)
@@ -5083,7 +5160,7 @@ class BattleDirector(object):
 			profile = agent.get('profile') or {}
 			class_tag = profile.get('class_tag', 'mediumTank')
 			personality = agent.get('personality') or {}
-			skill_tier = 'hard'
+			skill_tier = agent_skill_tier(agent)
 			ux, uz = dx / dist, dz / dist
 			side = 1.0 if ((int(agent.get('seed', 0)) + hits_here) & 1) else -1.0
 			nx, nz = -uz * side, ux * side
@@ -5177,7 +5254,7 @@ class BattleDirector(object):
 				if ag.get('team') != obs_team or ag.get('health_fraction', 1.0) <= 0.0 or ag.get('position') is None:
 					continue
 				ag_class = ag['profile'].get('class_tag', 'mediumTank')
-				ag_skill = 'hard'
+				ag_skill = agent_skill_tier(ag)
 				if ag_skill == 'easy':
 					continue
 				# Per-bot cooldown (55s) and per-battle cap (max 2 blind-fire engagements per bot)
@@ -5216,7 +5293,7 @@ class BattleDirector(object):
 			_tm_last_tr[obs_team] = now_f
 			best_ag['last_tracer_detect_at'] = now_f
 			best_ag['tracer_detect_count'] = int(best_ag.get('tracer_detect_count', 0) or 0) + 1
-			best_skill = 'hard'
+			best_skill = agent_skill_tier(best_ag)
 			scatter = 8.5 if best_skill == 'hard' else (13.0 if best_skill == 'medium' else 18.0)
 			ang = float((int(best_ag.get('seed', 0)) + int(now_f * 13)) % 360) * (math.pi / 180.0)
 			approx_pos = (sx + math.cos(ang) * scatter, sy, sz + math.sin(ang) * scatter)
@@ -5298,7 +5375,7 @@ class BattleDirector(object):
 			exact_left = max(0.0, real_rld - elapsed) if info else 0.0
 			if live_rld is not None:
 				exact_left = max(exact_left, live_rld)
-			skill = 'hard'
+			skill = agent_skill_tier(agent)
 			seed = int((agent or {}).get('seed', 0) or 0) + int(target_id or 0)
 			if skill == 'hard':
 				err_mult = 0.98 + 0.04 * ((seed % 11) / 10.0)
@@ -5348,6 +5425,7 @@ class BattleDirector(object):
 			# Scan all visible enemies within 165m to see if ANY loaded enemy has its gun ray locked on our peek point
 			team = int(agent.get('team', 1) or 1)
 			known = self._known_contacts(team, now)
+			locking_cnt = 0
 			for oc in known:
 				if not oc.get('visible') or oc.get('position') is None:
 					continue
@@ -5371,9 +5449,11 @@ class BattleDirector(object):
 					# Check that no mountain/solid 3D building blocks this enemy from our peek point
 					s_ids = oc.get('shootable_by_ids')
 					if (s_ids and int(agent['id']) in s_ids) or self._has_3d_sightline(check_pt, oc['position'], 1.45):
-						res['any_loaded_gun_locking'] = True
-						res['locking_enemy_id'] = oid
-						break
+						locking_cnt += 1
+						if not res['any_loaded_gun_locking']:
+							res['any_loaded_gun_locking'] = True
+							res['locking_enemy_id'] = oid
+			res['locking_count'] = locking_cnt
 			res['safe_punish_window'] = bool(
 				(res['target_reload_left'] >= 2.1 or res['target_looking_away']) and
 				not res['any_loaded_gun_locking']
@@ -5402,7 +5482,7 @@ class BattleDirector(object):
 			d_imp = _distance_2d(vpos, impact_pos)
 			if not direct_hit and d_imp > 30.0:
 				return
-			skill_tier = 'hard'
+			skill_tier = agent_skill_tier(agent)
 			if skill_tier == 'easy' and not direct_hit:
 				return
 			agent['arty_threat_pos'] = (float(spg_pos[0]), float(spg_pos[1]), float(spg_pos[2]))
@@ -5584,11 +5664,15 @@ class BattleDirector(object):
 						bx, bz = best_f[0], best_f[1]
 				except Exception:
 					pass
+				_bnds_spg = self.bounds or self.arena_bounds
+				if _bnds_spg is not None and len(_bnds_spg) >= 4:
+					bx = max(float(_bnds_spg[0]) + 42.0, min(float(_bnds_spg[2]) - 42.0, bx))
+					bz = max(float(_bnds_spg[1]) + 42.0, min(float(_bnds_spg[3]) - 42.0, bz))
 				_claimed_pts.append((bx, bz))
 				pt = (bx, float(position[1]), bz)
 				grid = _real_cover_grid()
 				if grid is not None and hasattr(grid, 'snap_to_safe_baked_point'):
-					safe_pt = grid.snap_to_safe_baked_point(pt, 6)
+					safe_pt = grid.snap_to_safe_baked_point(pt, 8)
 					if safe_pt is not None:
 						return safe_pt
 				return pt
@@ -5690,9 +5774,11 @@ class BattleDirector(object):
 		except Exception:
 			return tuple(position)
 
-	def _find_wreck_cover(self, agent, position, enemy_pos, max_radius=28.0, ally_positions=()):
+	def _find_wreck_cover(self, agent, position, enemy_pos, max_radius=28.0, ally_positions=(), now=None, reload_time=4.0, shoot_timer=999.0):
 		"""Find a nearby dead tank wreck ('труп танка') to use as a hull-down / lower-plate shield in heavy brawls ('в мясных случаях')."""
 		try:
+			if now is None:
+				now = _CLOCK_FN()
 			wrecks = getattr(self, 'wrecks', None)
 			if not wrecks or position is None or enemy_pos is None:
 				return None
@@ -5921,8 +6007,19 @@ class BattleDirector(object):
 						bucket = self._pocket_buckets.get((bx0 + dbx, bz0 + dbz))
 						if not bucket:
 							continue
+						_c_tag = str(profile.get('class_tag') or 'mediumTank')
+						_tank_hw = float(agent.get('hull_width') or profile.get('hull_width') or (3.65 if _c_tag == 'heavyTank' else (3.25 if _c_tag in ('mediumTank', 'AT-SPG') else 2.75)))
+						_tank_gh = float(agent.get('gun_height') or profile.get('gun_height') or (2.15 if _c_tag == 'heavyTank' else (1.85 if _c_tag == 'mediumTank' else 1.52)))
 						for pk in bucket:
-							sx, sy, sz, kx, ky, kz, nx, nz, kind = pk
+							sx, sy, sz, kx, ky, kz, nx, nz, kind = pk[:9]
+							min_gh = float(pk[9]) if len(pk) >= 10 else 1.20
+							max_hw = float(pk[10]) if len(pk) >= 11 else 4.20
+							sill_h = float(pk[11]) if len(pk) >= 12 else 0.0
+							# Verify tank physical dimensions fit the firing window/ramp and gun clears the sill!
+							if _tank_hw > max_hw + 0.15:
+								continue
+							if kind in (2, 3) and _tank_gh < min_gh:
+								continue
 							_bl_key = (int(round(kx)), int(round(kz)))
 							if now < float(_pk_bl.get(_bl_key, 0.0) or 0.0):
 								continue
@@ -5937,15 +6034,19 @@ class BattleDirector(object):
 							align = (tdx * nx + tdz * nz) / tdist
 							if align < (0.38 if is_casemate else 0.32):
 								continue
-							if self._is_mountain_blocked((kx, ky, kz), enemy_pos) or self._is_chord_impassable(position, (sx, sy, sz)) or self._is_chord_impassable(position, (kx, ky, kz)):
+							if self._is_mountain_blocked((kx, ky, kz), enemy_pos):
+								continue
+							if dd_sq > 196.0 and (self._is_chord_impassable(position, (sx, sy, sz)) or self._is_chord_impassable(position, (kx, ky, kz))):
+								continue
+							if dd_sq <= 196.0 and (self._is_water_or_cliff_chord(position, (sx, sy, sz)) or self._is_hazard_point((sx, sy, sz), 1) or self._is_hazard_point((kx, ky, kz), 1)):
 								continue
 							_pk_3d_los = False
 							try:
 								from gui.mods.offhangar.ai import bot_subengine as _bsub_fpk
-								_pk_3d_los = bool(_bsub_fpk.check_3d_sightline((kx, ky, kz), enemy_pos, 1.45))
+								_pk_3d_los = bool(_bsub_fpk.check_3d_sightline((kx, ky, kz), enemy_pos, _tank_gh))
 							except Exception:
 								_pk_3d_los = False
-							if (kind == 1 or tdist <= 95.0) and not _pk_3d_los and self._is_chord_impassable((kx, ky, kz), enemy_pos):
+							if (kind in (1, 3) or tdist <= 95.0) and not _pk_3d_los and self._is_chord_impassable((kx, ky, kz), enemy_pos):
 								continue
 							if kind == 1 and not self._is_chord_impassable((sx, sy, sz), (sx + (tdx / tdist) * min(18.0, tdist * 0.7), sy, sz + (tdz / tdist) * min(18.0, tdist * 0.7))):
 								continue
@@ -5967,6 +6068,9 @@ class BattleDirector(object):
 								score += 18.0
 							elif kind == 2 and prefer_hulldown:
 								score += 18.0
+							elif kind == 3:
+								# Firing window / embrasure bonus when tank gun clears sill while hull is shielded
+								score += 22.0 if prefer_hulldown else 16.0
 							if score > best_score:
 								best_score = score
 								if is_casemate:
@@ -5988,7 +6092,7 @@ class BattleDirector(object):
 								}
 
 			# Evaluate nearby dead tank wrecks as tactical lower-plate/hull-down cover in brawls ("хорошее укрытие в мясных случаях")!
-			wreck_cov = self._find_wreck_cover(agent, position, enemy_pos, max_radius=min(28.0, float(max_radius)), ally_positions=ally_positions)
+			wreck_cov = self._find_wreck_cover(agent, position, enemy_pos, max_radius=min(28.0, float(max_radius)), ally_positions=ally_positions, now=now, reload_time=agent.get('reload_time', 4.0), shoot_timer=agent.get('shoot_timer', 999.0))
 			if wreck_cov is not None and float(wreck_cov.get('score', 0.0)) > best_score:
 				best_res = wreck_cov
 				best_score = float(wreck_cov.get('score', 0.0))
@@ -6238,7 +6342,7 @@ class BattleDirector(object):
 		  * Medium reload (2.4s..5.5s): transitions to `punish_peek` — steps out to a clear line of
 		    sight, fires a shot, and retreats before the enemy finishes reloading!
 		"""
-		skill_tier = 'hard'
+		skill_tier = agent_skill_tier(agent)
 		if skill_tier not in ('hard', 'medium'):
 			return None
 		tank_level = int(agent.get('profile', {}).get('level', 5) or 5)
@@ -6420,7 +6524,7 @@ class BattleDirector(object):
 		if horiz_dist < 3.0 or horiz_dist > 46.0:
 			return None
 
-		skill_tier = 'hard'
+		skill_tier = agent_skill_tier(agent)
 		if skill_tier == 'easy':
 			return None
 		profile = agent.get('profile') or {}
@@ -6507,7 +6611,7 @@ class BattleDirector(object):
 				return None
 			if _number(agent.get('health_fraction', 1.0), 1.0) < 0.62:
 				return None
-			skill_tier = 'hard'
+			skill_tier = agent_skill_tier(agent)
 			if skill_tier == 'easy':
 				return None
 			if skill_tier == 'medium' and ((int(agent.get('seed', 0) or 0) + int(agent.get('id', 0) or 0)) % 3 == 0):
@@ -6592,7 +6696,7 @@ class BattleDirector(object):
 			class_tag = profile.get('class_tag', 'mediumTank')
 			if class_tag in ('SPG', 'AT-SPG') or profile.get('has_limited_traverse'):
 				return None
-			skill_tier = 'hard'
+			skill_tier = agent_skill_tier(agent)
 			if skill_tier == 'easy':
 				return None
 			battle_start = float(self.__dict__.get('_battle_start_at', now) or now)
@@ -6729,9 +6833,19 @@ class BattleDirector(object):
 			# Once our gun is loaded (<= 0.45s) and we haven't been hit in the last 3.8s, allow peeking/shooting instead of freezing in cover forever!
 			if reload_remaining <= 0.45 and inc_age > 3.8:
 				return None
+			ray_info = self._evaluate_enemy_gun_rays_and_reload(agent, position, contact, now=now)
+			locking_cnt = int(ray_info.get('locking_count', 0) or 0)
+			fear_locking = min(0.55, locking_cnt * 0.26)
+			fear_incoming = 0.35 if inc_age <= 4.0 else (0.20 if inc_age <= 7.0 else 0.0)
+			fear_hp = 0.45 if mortal_danger else (1.0 - hp_frac) * 0.35
+			fear_balance = 0.30 if force_balance <= -0.7 else (0.15 if force_balance < 0.0 else 0.0)
+			fear_reload = 0.20 if reload_remaining >= 2.5 else (0.10 if reload_remaining >= 1.2 else 0.0)
+			fear_score = min(1.0, fear_locking + fear_incoming + fear_hp + fear_balance + fear_reload)
+			agent['fear_score'] = round(fear_score, 3)
+
 			should_fear = False
 			reverse_retreat = (dist <= 135.0 or is_casemate)
-			if mortal_danger:
+			if fear_score >= 0.52 or mortal_danger:
 				should_fear = True
 			elif inc_age <= 6.5 and (hp_frac < 0.72 or enemies_135 >= 2 or reload_remaining > 0.75):
 				should_fear = True
@@ -6793,7 +6907,7 @@ class BattleDirector(object):
 			class_tag = profile.get('class_tag', 'mediumTank')
 			if class_tag in ('SPG', 'AT-SPG'):
 				return None
-			skill_tier = 'hard'
+			skill_tier = agent_skill_tier(agent)
 			if skill_tier == 'easy':
 				return None
 			if _number(agent.get('health_fraction', 1.0), 1.0) < 0.42 or force_balance < 0.85:
@@ -6928,12 +7042,13 @@ class BattleDirector(object):
 		_s_ids = contact.get('shootable_by_ids')
 		has_direct_lane = bool((_s_ids is not None and bot_id in _s_ids) or (_s_ids is None and self._has_3d_sightline(position, c_pos, 1.45)))
 		can_circle = (
-			(_is_spg_prey and dist <= 165.0) or
-			((has_direct_lane or dist <= 92.0) and
-			 _number(agent.get('health_fraction', 1.0), 1.0) >= 0.20 and
-			 enemies_near_target <= 3)
+			(_is_spg_prey and dist <= 105.0 and enemies_near_target <= 2) or
+			(has_direct_lane and
+			 dist <= (48.0 if class_tag == 'lightTank' else 36.0) and
+			 _number(agent.get('health_fraction', 1.0), 1.0) >= 0.35 and
+			 enemies_near_target <= 1)
 		)
-		max_orbit_d = 165.0 if _is_spg_prey else (95.0 if class_tag == 'lightTank' else 84.0)
+		max_orbit_d = 105.0 if _is_spg_prey else (48.0 if class_tag == 'lightTank' else 36.0)
 		if can_circle and 4.5 <= dist <= max_orbit_d and (not self._is_chord_impassable(position, c_pos) or (_is_spg_prey and dist <= 135.0)):
 			_t_max_hp = _number(contact.get('max_health', 1200.0), 1200.0)
 			_t_arm = _number(contact.get('armor', 80.0), 80.0)
@@ -7150,7 +7265,7 @@ class BattleDirector(object):
 		if agent.get('target_id') is None and inc_age > 6.0:
 			return move_position
 
-		skill_tier = 'hard'
+		skill_tier = agent_skill_tier(agent)
 		if move_position is None or position is None:
 			return move_position
 
@@ -7413,7 +7528,7 @@ class BattleDirector(object):
 		eb = self.bases.get(2 if my_t == 1 else 1)
 		if eb is None:
 			return False
-		if bool(agent.get('_is_capturing_base')) and math.hypot(float(position[0]) - float(eb[0]), float(position[2]) - float(eb[1])) <= 34.0:
+		if bool(agent.get('_is_capturing_base')) and math.hypot(float(position[0]) - float(eb[0]), float(position[2]) - float(eb[1])) <= 50.0:
 			return True
 		alive_enemies = 0
 		allies_near_cap = []
@@ -7430,7 +7545,14 @@ class BattleDirector(object):
 						allies_near_cap.append((d_eb, int(ag['id'])))
 		allies_near_cap.sort()
 		capper_ids = [aid for _, aid in allies_near_cap]
-		max_cappers = 2 if alive_enemies >= 5 else 3
+		_is_dom_cap = (self.bases.get(1) is not None and self.bases.get(1) == self.bases.get(2)) or (getattr(self, 'control_point', None) is not None)
+		if _is_dom_cap:
+			max_cappers = 1 if alive_enemies >= 5 else 2
+			_rid_cap = str((agent.get('route') or {}).get('id', ''))
+			if alive_enemies >= 5 and _rid_cap not in ('dom_brawl_inner', '') and math.hypot(float(position[0]) - float(eb[0]), float(position[2]) - float(eb[1])) > 28.0:
+				return False
+		else:
+			max_cappers = 2 if alive_enemies >= 5 else 3
 		if my_id in capper_ids:
 			return capper_ids.index(my_id) < max_cappers
 		return len(capper_ids) < max_cappers
@@ -7528,6 +7650,8 @@ class BattleDirector(object):
 	def order_for(self, bot_id, position, hull_yaw, health, max_health, now, reload_time=4.0, shoot_timer=999.0):
 		self._last_order_now = float(now or 0.0)
 		agent = self.agents[int(bot_id)]
+		agent['reload_time'] = float(reload_time or 4.0)
+		agent['shoot_timer'] = float(shoot_timer or 999.0)
 		self._update_base_defenders(int(agent.get('team', 1) or 1), self._last_order_now)
 		agent['position'] = tuple(position)
 		agent['health_fraction'] = (
@@ -7633,12 +7757,13 @@ class BattleDirector(object):
 			_spg_hit_until = float(agent.get('hit_reaction_until', 0.0) or 0.0)
 			_spg_hit_pos = agent.get('hit_reaction_pos')
 			if now < _spg_hit_until and _spg_hit_pos is not None and _distance_2d(position, _spg_hit_pos) > 5.0:
-				order['move_position'] = _spg_hit_pos
-				order['throttle_override'] = None
-				order['fire_allowed'] = False
-				order['combat_mode'] = 'artillery_reposition'
-				agent['last_order'] = order
-				return order
+				if not _enemy_approaching and not (contact is not None and contact.get('visible') and _c_dist_spg <= 240.0):
+					order['move_position'] = _spg_hit_pos
+					order['throttle_override'] = None
+					order['fire_allowed'] = False
+					order['combat_mode'] = 'artillery_reposition'
+					agent['last_order'] = order
+					return order
 			_c_age = max(0.0, _number(now) - _number(contact.get('last_seen'), -999.0)) if contact is not None else 999.0
 			_is_tracer_shot = bool(
 				contact is not None and (
@@ -7899,7 +8024,7 @@ class BattleDirector(object):
 				agent['target_impenetrable'] = False
 				agent['_last_impen_tid'] = int(contact['id'])
 			_bounces_on_tgt = int((agent.get('bounces_on_target') or {}).get(int(contact['id']), 0) or 0)
-			if _bounces_on_tgt >= 2 and 'hard' != 'easy':
+			if _bounces_on_tgt >= 2 and agent_skill_tier(agent) != 'easy':
 				# After 2+ consecutive bounces on this target, load highest-penetration non-HE shell (Gold APCR/HEAT)!
 				_best_gold_idx = order['shell_index']
 				_best_gold_pen = 0.0
@@ -8255,11 +8380,11 @@ class BattleDirector(object):
 					agent['last_seen_enemy_at'] = now
 					_ctag_m = profile.get('class_tag', 'mediumTank')
 					_is_combat_lt_m = bool(agent.get('is_combat_lt') or profile.get('is_infantry_lt'))
-					_sk_m = 'hard'
+					_sk_m = agent_skill_tier(agent)
 					_meta_m = str(agent.get('meta_role', 'standard'))
 					_is_casemate_m = bool(profile.get('has_limited_traverse') or _ctag_m == 'AT-SPG')
-					_in_brawl_zone = (distance <= 165.0 or bool(agent.get('route_completed')) or agent.get('health_fraction', 1.0) < 0.55)
-					_pk_m = None if not _in_brawl_zone else self._find_tactical_pocket(agent, position, contact['position'], max_radius=34.0)
+					_in_brawl_zone = (distance <= 220.0 or bool(agent.get('route_completed')) or agent.get('health_fraction', 1.0) < 0.65)
+					_pk_m = None if not _in_brawl_zone else self._find_tactical_pocket(agent, position, contact['position'], max_radius=38.0)
 					if _pk_m is not None and _pk_m.get('wreck_id') is not None:
 						order['wreck_cover_id'] = _pk_m.get('wreck_id')
 					_hd_pos = None if (_pk_m is not None or not _in_brawl_zone) else self._terrain_hulldown_position(agent, position, contact['position'], route_position)
@@ -8310,7 +8435,7 @@ class BattleDirector(object):
 						_own_hp_h = _number(agent.get('hp_abs', agent.get('health', 1500.0)), 1500.0)
 						_tgt_hp_h = _number(contact.get('health', 1200.0), 1200.0)
 						_rld_rem_h = max(0.0, _number(reload_time, 8.0) - _number(shoot_timer, 999.0))
-						_max_pk_dist_h = 10.0 if distance <= 28.0 else 28.0
+						_max_pk_dist_h = 16.0 if distance <= 28.0 else 36.0
 						_has_near_corner_h = (_pk_m is not None and _distance_2d(position, _pk_m['stand']) <= _max_pk_dist_h)
 						_clinch_latched = (
 							int(agent.get('_latched_clinch_tid', -999) or -999) == int(contact['id']) and
@@ -8361,14 +8486,14 @@ class BattleDirector(object):
 						# Never send a turretless TD at <= 145m to _spread_attack_position (which is at desired_range=250m and makes it turn its side/rear!).
 						_rld_rem_td = max(0.0, _number(reload_time, 6.0) - _number(shoot_timer, 999.0))
 						# Bush / foliage concealment check: if TD is in a bush and distance >= 115m, hold position with camo net!
-						_fol_list = getattr(self, 'foliage', None) or ()
+						_fol_list = getattr(self, 'foliage', None) or (self.map_data.get('foliage') if isinstance(self.map_data, dict) else None) or ()
 						_td_in_bush = any(((_fb[0] - position[0]) ** 2 + (_fb[2] - position[2]) ** 2) <= 36.0 for _fb in _fol_list) if _fol_list else False
 						if _td_in_bush and distance >= 115.0 and not _mtn_blocked:
 							order['move_position'] = tuple(position)
 							order['face_position'] = contact['position']
 							order['throttle_override'] = 0.0
-							order['combat_mode'] = 'support_snipe' 
-						if distance < 22.0:
+							order['combat_mode'] = 'support_snipe'
+						elif distance < 22.0:
 							# Close-quarters anti-circle defense: if enemy is trying to get around our gun arc, back up straight while keeping front armor on enemy!
 							_td_dx = float(contact['position'][0]) - float(position[0])
 							_td_dz = float(contact['position'][2]) - float(position[2])
@@ -8419,7 +8544,7 @@ class BattleDirector(object):
 					order['fire_allowed'] = False
 				elif order.get('combat_mode') not in ('cliff_dive_ram', 'airborne_jump_shot', 'crest_depress_peek', 'circle_of_death', 'defender_shield', 'lone_wolf_retreat', 'lone_wolf_stalk', 'wolfpack_encircle', 'hill_descent_flank', 'clinch', 'ram_brawl'):
 					reload_remaining = max(0.0, _number(reload_time, 4.0) - _number(shoot_timer, 999.0))
-					skill_tier = 'hard'
+					skill_tier = agent_skill_tier(agent)
 					_ctag_f = profile.get('class_tag', 'mediumTank')
 					_is_casemate_f = bool(profile.get('has_limited_traverse') or _ctag_f == 'AT-SPG')
 					_meta_f = str(agent.get('meta_role', 'standard'))
@@ -8563,7 +8688,7 @@ class BattleDirector(object):
 				# v5.1: Enemy bot reacting to provocation (taking the bait and driving out of cover!)
 				_prov_until = float(agent.get('provoked_until', 0.0) or 0.0)
 				if now < _prov_until and agent.get('provoked_pos') is not None and distance <= 190.0:
-					_sk_prov = 'hard'
+					_sk_prov = agent_skill_tier(agent)
 					_takes_bait = (_sk_prov == 'easy') or (_sk_prov == 'medium' and (int(agent.get('seed', 0)) % 2 == 0)) or (personality.get('aggression', 0.5) >= 0.62)
 					if _takes_bait and agent.get('health_fraction', 1.0) >= 0.35:
 						order['move_position'] = self._spread_attack_position(agent, position, agent['provoked_pos'])
@@ -8626,7 +8751,7 @@ class BattleDirector(object):
 					float(contact['position'][0]) + float(_u_vel[0]) * _ext_t,
 					float(contact['position'][1]),
 					float(contact['position'][2]) + float(_u_vel[1]) * _ext_t)
-				_sk_u = 'hard'
+				_sk_u = agent_skill_tier(agent)
 				_is_tracer_tgt = bool(
 					(agent.get('tracer_target_id') == contact['id'] and now < float(agent.get('tracer_blind_until', 0.0) or 0.0)) or
 					(contact.get('tracer_spotted_at') and (now - float(contact.get('tracer_spotted_at', -999.0))) <= 6.0))
@@ -8993,17 +9118,17 @@ class BattleDirector(object):
 		_is_dom_f = (self.bases.get(1) is not None and self.bases.get(1) == self.bases.get(2))
 		_r_id_f = str((agent.get('route') or {}).get('id', ''))
 		_d_eb_f = _distance_2d(position, _eb_cap_f) if _eb_cap_f is not None else 999.0
-		if _d_eb_f > 36.0:
+		if _d_eb_f > 50.0:
 			agent['_is_capturing_base'] = False
 		_can_cap_f = (
 			profile.get('class_tag') != 'SPG' and
 			order.get('combat_mode') != 'squad_defend_base' and
 			_eb_cap_f is not None and
-			_d_eb_f <= 45.0 and
+			_d_eb_f <= 50.0 and
 			self._should_bot_capture_base(agent, position, now) and
-			(not _is_dom_f or 'cap' in _r_id_f or 'base' in _r_id_f or _d_eb_f <= 34.0))
-		# Redirect excess K/D Hunters BEFORE they step into the 30m capture circle (at 32..65m out)!
-		if not _can_cap_f and profile.get('class_tag') != 'SPG' and _eb_cap_f is not None and _d_eb_f <= 65.0:
+			(not _is_dom_f or 'cap' in _r_id_f or 'base' in _r_id_f or _d_eb_f <= 50.0))
+		# Redirect excess K/D Hunters BEFORE they step into the capture circle (at 32..95m out in Domination, 65m in CTF)!
+		if not _can_cap_f and profile.get('class_tag') != 'SPG' and _eb_cap_f is not None and _d_eb_f <= (95.0 if _is_dom_f else 65.0):
 			agent['route_completed'] = True
 			if contact is None:
 				_kd_out = self._kd_hunt_objective(agent, position, now)
@@ -9014,21 +9139,23 @@ class BattleDirector(object):
 					order['combat_mode'] = 'converge'
 		if _can_cap_f:
 			agent['route_completed'] = True
-			if _d_eb_f <= 30.0:
+			if _d_eb_f <= 48.0:
 				agent['_is_capturing_base'] = True
 			_aid_cp = int(agent.get('id', 0) or 0)
 			_ang_cp = (_aid_cp * 1.947787) % (2.0 * math.pi)
-			_rad_cp = 5.5 + float(_aid_cp % 3) * 2.5
+			# Official 50m WoT base capture circle: distribute bots comfortably at 14m..36m radius!
+			_rad_cp = 14.0 + float(_aid_cp % 4) * 6.5
 			_cap_slot = (
 				float(_eb_cap_f[0]) + math.cos(_ang_cp) * _rad_cp,
 				float(position[1]),
 				float(_eb_cap_f[1]) + math.sin(_ang_cp) * _rad_cp)
 			_grid_cp = _real_cover_grid()
 			if _grid_cp is not None and hasattr(_grid_cp, 'snap_to_safe_baked_point'):
-				_sn_cp = _grid_cp.snap_to_safe_baked_point(_cap_slot, 3)
-				if _sn_cp is not None and 3.5 <= _distance_2d(_sn_cp, _eb_cap_f) <= 15.0:
+				_sn_cp = _grid_cp.snap_to_safe_baked_point(_cap_slot, 6)
+				if _sn_cp is not None and 6.0 <= _distance_2d(_sn_cp, _eb_cap_f) <= 44.0:
 					_cap_slot = _sn_cp
-			if _d_eb_f <= 16.0 and _distance_2d(position, _cap_slot) <= 6.0:
+			# Hold position inside base capture circle (up to 46m from flag center)
+			if _d_eb_f <= 46.0 and _distance_2d(position, _cap_slot) <= 8.5:
 				order['move_position'] = tuple(position)
 				order['throttle_override'] = 0.0
 			else:
@@ -9105,10 +9232,18 @@ class BattleDirector(object):
 				_grid_clamp = _real_cover_grid()
 				if _grid_clamp is not None and hasattr(_grid_clamp, 'clamp_to_safe_corridor'):
 					order['move_position'] = _grid_clamp.clamp_to_safe_corridor(position, _mv_final)
+			if order.get('combat_mode') == 'route' and agent.get('_holding_clash_zone') and order.get('move_position') is not None and _distance_2d(position, order['move_position']) <= 4.5:
+				order['move_position'] = tuple(position)
+				order['throttle_override'] = 0.0
+				order['combat_mode'] = 'cover_hold'
+				_ch_face = agent.get('_clash_hold_face')
+				if _ch_face is not None and order.get('target_id') is None:
+					order['face_position'] = _ch_face
+					order['aim_position'] = _ch_face
 			# v12.5 Anti-Stall Mid-Route Waypoint Guard:
 			# If a bot on 'route' has move_position within 6.5m of position before completing its route,
 			# advance waypoint_index immediately so it can NEVER stall in driver_arrived mid-route!
-			if (order.get('combat_mode') == 'route' and not agent.get('route_completed') and
+			if (order.get('combat_mode') == 'route' and not agent.get('route_completed') and not agent.get('_holding_clash_zone') and
 					order.get('move_position') is not None and _distance_2d(position, order['move_position']) <= 6.5):
 				_rt_cur = agent.get('route') or {}
 				_wps_cur = _rt_cur.get('waypoints') or ()
@@ -9124,74 +9259,121 @@ class BattleDirector(object):
 						order['aim_position'] = route_position
 		except Exception:
 			pass
-		# v15.0 Populate 3D Trajectory Plan (plan_waypoints), Tactic Selection Reason, and Action Description for Debug & 3D Radar
+		# v15.1 Only populate radar trajectory strings when external radar browser is actively polling (zero main-thread A* or log I/O spam!)
 		try:
-			_cm_fin = str(order.get('combat_mode', 'route') or 'route')
-			_rt_obj = agent.get('route') or {}
-			_rt_id_fin = str(_rt_obj.get('id', 'direct') or 'direct')
-			_rt_wps_fin = _rt_obj.get('waypoints') or ()
-			_wp_idx_fin = int(agent.get('waypoint_index', 0) or 0)
-			if not order.get('plan_waypoints'):
-				_pw_list = []
-				_mp_f0 = order.get('move_position')
-				_grid_pw = _real_cover_grid()
-				if _mp_f0 is not None and _distance_2d(position, _mp_f0) > 2.5:
-					if _grid_pw is not None and hasattr(_grid_pw, 'trace_terrain_path') and _distance_2d(position, _mp_f0) > 20.0:
-						for _tp_w in (_grid_pw.trace_terrain_path(position, _mp_f0, 6) or ()):
-							_pw_list.append((round(float(_tp_w[0]), 1), round(float(_tp_w[1]), 1), round(float(_tp_w[2]), 1)))
-					if not _pw_list:
+			from gui.mods.offhangar.ai import bot_subengine as _bsub_rad
+			if (time.time() - float(getattr(_bsub_rad, '_LAST_RADAR_POLL_TIME', 0.0) or 0.0)) <= 3.0:
+				_cm_fin = str(order.get('combat_mode', 'route') or 'route')
+				_rt_obj = agent.get('route') or {}
+				_rt_id_fin = str(_rt_obj.get('id', 'direct') or 'direct')
+				_rt_wps_fin = _rt_obj.get('waypoints') or ()
+				_wp_idx_fin = int(agent.get('waypoint_index', 0) or 0)
+				if not order.get('plan_waypoints'):
+					_pw_list = []
+					_mp_f0 = order.get('move_position')
+					if _mp_f0 is not None and _distance_2d(position, _mp_f0) > 2.5:
 						_pw_list.append((round(float(_mp_f0[0]), 1), round(float(_mp_f0[1]), 1), round(float(_mp_f0[2]), 1)))
-				if _cm_fin == 'route' and _rt_wps_fin and not agent.get('route_completed'):
-					for _k_w in range(_wp_idx_fin + 1, min(len(_rt_wps_fin), _wp_idx_fin + 6)):
-						_w_item_f = _rt_wps_fin[_k_w]
-						_wy_f = self._ground_height(float(_w_item_f[0]), float(_w_item_f[1]), float(position[1]))
-						_w_pt_f = (round(float(_w_item_f[0]), 1), round(float(_wy_f), 1), round(float(_w_item_f[1]), 1))
-						if not _pw_list or _distance_2d(_pw_list[-1], _w_pt_f) > 6.0:
-							_pw_list.append(_w_pt_f)
-				order['plan_waypoints'] = _pw_list
-			if not order.get('tactic_reason'):
-				if contact is not None:
-					_c_d_fin = _distance_2d(position, contact['position'])
-					_c_id_fin = contact.get('id')
-					if _cm_fin == 'flank':
-						order['tactic_reason'] = '3D Flank (d=%.0fm до #%s, обход с учётом маршрута %s)' % (_c_d_fin, str(_c_id_fin), _rt_id_fin)
-					elif _cm_fin == 'punish_peek':
-						order['tactic_reason'] = '3D Peek-a-Boo (d=%.0fm до #%s, 3D-прострел из укрытия)' % (_c_d_fin, str(_c_id_fin))
-					elif _cm_fin == 'punish_push':
-						order['tactic_reason'] = '3D Reload Punish Push (враг #%s на КД, d=%.0fm)' % (str(_c_id_fin), _c_d_fin)
-					elif _cm_fin == 'reload_cover':
-						order['tactic_reason'] = '3D Cover Pullback (откат в 3D-тень на КД от #%s)' % str(_c_id_fin)
-					elif _cm_fin in ('ram_brawl', 'clinch'):
-						order['tactic_reason'] = 'Close Brawl / Clinch (d=%.0fm до #%s)' % (_c_d_fin, str(_c_id_fin))
-					elif _cm_fin == 'advance_contact':
-						order['tactic_reason'] = '3D Advance to Contact (сближение с #%s по коридору %s, d=%.0fm)' % (str(_c_id_fin), _rt_id_fin, _c_d_fin)
-					else:
-						order['tactic_reason'] = '3D Combat (%s по цели #%s, d=%.0fm)' % (_cm_fin, str(_c_id_fin), _c_d_fin)
-				else:
-					order['tactic_reason'] = 'Навигация по маршруту %s (точка %d/%d)' % (_rt_id_fin, min(_wp_idx_fin + 1, max(1, len(_rt_wps_fin))), max(1, len(_rt_wps_fin)))
-			if not order.get('action_desc'):
-				_mp_act = order.get('move_position') or position
-				_fire_str = 'огонь разрешён' if order.get('fire_allowed') else 'сближение/манёвр'
-				order['action_desc'] = 'Ход -> (%.0f, %.0f) [%s, %s]' % (float(_mp_act[0]), float(_mp_act[2]), _cm_fin, _fire_str)
-
-			# Emit structured [TACTIC_PLAN] debug log on mode/target change or LT/MT dynamic plan update (throttled to 4.0s per bot)
-			_prev_log_cm = agent.get('_last_logged_tactic_mode')
-			_prev_log_tid = agent.get('_last_logged_tactic_tid')
-			_prev_log_at = float(agent.get('_last_logged_tactic_at', -999.0) or -999.0)
-			_cur_tid_log = order.get('target_id')
-			_is_lt_mt_dyn = (_cm_fin in ('circle_of_death', 'flank', 'wolfpack_encircle') and profile.get('class_tag') in ('lightTank', 'mediumTank'))
-			if ((_cm_fin != _prev_log_cm or _cur_tid_log != _prev_log_tid) and (now - _prev_log_at) >= 2.2) or (_is_lt_mt_dyn and (now - _prev_log_at) >= 5.0):
-				agent['_last_logged_tactic_mode'] = _cm_fin
-				agent['_last_logged_tactic_tid'] = _cur_tid_log
-				agent['_last_logged_tactic_at'] = float(now)
-				_pw_str = ' -> '.join('(%.0f,%.0f)' % (float(p[0]), float(p[2])) for p in (order.get('plan_waypoints') or ())[:4])
-				_offh_ai_log_note(
-					'TACTIC_PLAN bot=%s (%s) mode=%s route=%s[%d] tgt=%s | WHY: %s | PLAN: %s | ACT: %s' % (
-						str(agent.get('id')), str(profile.get('class_tag', 'Tank')), _cm_fin, _rt_id_fin, _wp_idx_fin,
-						str(_cur_tid_log), str(order.get('tactic_reason', '')), _pw_str or 'hold', str(order.get('action_desc', ''))))
+					if _cm_fin == 'route' and _rt_wps_fin and not agent.get('route_completed'):
+						for _k_w in range(_wp_idx_fin + 1, min(len(_rt_wps_fin), _wp_idx_fin + 5)):
+							_w_item_f = _rt_wps_fin[_k_w]
+							_wy_f = self._ground_height(float(_w_item_f[0]), float(_w_item_f[1]), float(position[1]))
+							_w_pt_f = (round(float(_w_item_f[0]), 1), round(float(_wy_f), 1), round(float(_w_item_f[1]), 1))
+							if not _pw_list or _distance_2d(_pw_list[-1], _w_pt_f) > 6.0:
+								_pw_list.append(_w_pt_f)
+					order['plan_waypoints'] = _pw_list
+				if not order.get('tactic_reason'):
+					order['tactic_reason'] = 'Бой (%s)' % _cm_fin if contact is not None else 'Маршрут %s' % _rt_id_fin
 		except Exception:
 			pass
+		_rld_rem_tac = max(0.0, _number(reload_time, 4.0) - _number(shoot_timer, 999.0))
+		order = self._resolve_multitask_order(agent, order, position, contact, now, reload_remaining=_rld_rem_tac, shoot_timer=shoot_timer)
 		agent['last_order'] = order
+		return order
+
+	def _resolve_multitask_order(self, agent, order, position, contact, now, reload_remaining=0.0, shoot_timer=999.0):
+		"""v15.0 4-Channel Non-Conflicting Multitasking Engine (Argon 4 Architecture):
+		Channel 1: locomotion (movement along route / flank / cap / retreat / cover)
+		Channel 2: gunnery (target tracking, gun slew, lead angle, multitask_move_and_shoot)
+		Channel 3: hull_posture (hull angling, rhombus +-22..30 deg, reverse_front_lock)
+		Channel 4: tactical_overlay (scoring: wrecks/cover, shot-baiting, arty shotgun, TD bush ambush, chat callouts)
+		"""
+		try:
+			profile = agent.get('profile') or {}
+			class_tag = str(profile.get('class_tag', 'mediumTank'))
+			is_casemate = bool(profile.get('has_limited_traverse') or class_tag == 'AT-SPG')
+
+			# Channel 1: LOCOMOTION & P0_SURVIVAL_LOCK
+			cm = str(order.get('combat_mode', 'route') or 'route')
+			order['locomotion_mode'] = cm
+			is_survival = (
+				cm in ('take_cover', 'cover_hold', 'reload_cover', 'withdraw', 'last_stand_doomed_hold', 'fear_retreat') or
+				(order.get('throttle_override') is not None and float(order['throttle_override']) < -0.1) or
+				bool(order.get('locomotion_locked'))
+			)
+			order['locomotion_locked'] = is_survival
+			agent['locomotion_locked'] = is_survival
+
+			# Channel 2: GUNNERY (multitask_move_and_shoot — independent turret tracking & firing on the move)
+			if contact is not None and contact.get('position') is not None:
+				c_pos = contact['position']
+				dist_c = _distance_2d(position, c_pos)
+				max_engagement_range = 720.0 if class_tag == 'SPG' else 380.0
+				if dist_c <= max_engagement_range and not is_casemate:
+					order['target_id'] = contact['id']
+					order['aim_position'] = c_pos
+					order['multitask_move_and_shoot'] = True
+					_s_ids_mt = contact.get('shootable_by_ids')
+					_has_lane_mt = bool((_s_ids_mt is not None and agent.get('id') in _s_ids_mt) or (_s_ids_mt is None and not self._is_mountain_blocked(position, c_pos) and not self._is_chord_impassable(position, c_pos)))
+					if _has_lane_mt and reload_remaining <= 0.35 and cm not in ('reload_cover', 'take_cover'):
+						order['fire_allowed'] = True
+				elif dist_c <= max_engagement_range and is_casemate and cm not in ('route', 'advance', 'withdraw', 'fear_retreat'):
+					order['target_id'] = contact['id']
+					order['aim_position'] = c_pos
+					order['multitask_move_and_shoot'] = True
+			elif order.get('target_id') is None and agent.get('_ai_target_id') is not None:
+				order['target_id'] = agent.get('_ai_target_id')
+
+			# Channel 3: HULL POSTURE (reverse_front_lock & anti-rear exposure without overwriting pocket sidescrape angles)
+			if contact is not None and contact.get('position') is not None:
+				c_pos = contact['position']
+				dist_c = _distance_2d(position, c_pos)
+				if dist_c <= 135.0 or is_survival or is_casemate:
+					if cm not in ('punish_peek', 'bait_juke_out', 'bait_juke_back', 'reload_cover', 'cover_hold', 'route', 'advance'):
+						order['face_position'] = self._angled_face_position(agent, position, c_pos, now=now)
+					order['reverse_front_lock'] = True
+					if order.get('throttle_override') is not None and float(order['throttle_override']) < -0.05:
+						order['allow_tactical_reverse'] = True
+						order['rear_exposure_locked'] = True
+
+			# Channel 4: TACTICAL OVERLAY (Scoring & Chat transmission)
+			if order.get('wreck_cover_id') is not None or order.get('is_wreck_cover'):
+				order['tactic_score_wreck'] = 65.0
+				agent['tactical_score_wreck'] = agent.get('tactical_score_wreck', 0.0) + 65.0
+			elif cm in ('reload_cover', 'take_cover', 'punish_peek'):
+				order['tactic_score_cover'] = 35.0
+				agent['tactical_score_cover'] = agent.get('tactical_score_cover', 0.0) + 35.0
+
+			whiff_from = agent.get('last_whiff_from')
+			whiff_at = float(agent.get('last_whiff_at', -999.0) or -999.0)
+			if whiff_from is not None and (now - whiff_at) <= 3.8:
+				order['tactic_score_bait'] = 50.0
+				agent['tactical_score_bait'] = agent.get('tactical_score_bait', 0.0) + 50.0
+
+
+			if class_tag == 'SPG' and contact is not None:
+				c_dist = _distance_2d(position, contact['position'])
+				if c_dist <= 240.0:
+					order['tactic_score_spg_shotgun'] = 45.0
+					agent['tactical_score_spg_shotgun'] = agent.get('tactical_score_spg_shotgun', 0.0) + 45.0
+
+			if class_tag in ('AT-SPG', 'SPG'):
+				_fol_list = getattr(self, 'foliage', None) or (self.map_data.get('foliage') if isinstance(self.map_data, dict) else None) or ()
+				_in_bush = any(((_fb[0] - position[0]) ** 2 + (_fb[2] - position[2]) ** 2) <= 36.0 for _fb in _fol_list) if _fol_list else False
+				if _in_bush or cm == 'support_snipe':
+					order['tactic_score_bush_support'] = 40.0
+					agent['tactical_score_bush_support'] = agent.get('tactical_score_bush_support', 0.0) + 40.0
+		except Exception:
+			pass
 		return order
 
 	def _apply_squad_order(self, agent, order, position, now):
@@ -9205,6 +9387,8 @@ class BattleDirector(object):
 		same knob the rest of this module already uses for focus-fire
 		deference.
 		"""
+		if order.get('locomotion_locked') or order.get('combat_mode') in ('reload_cover', 'take_cover', 'cover_hold', 'cover_peek', 'cover_return', 'withdraw', 'last_stand_doomed_hold'):
+			return
 		if (agent.get('profile') or {}).get('class_tag') == 'SPG' or order.get('combat_mode') in ('artillery_hold', 'artillery_fire', 'artillery_deploy', 'artillery_reposition'):
 			return
 		squad = self._squad_for(agent)
@@ -9331,6 +9515,8 @@ class BattleDirector(object):
 					leader['target_id'])
 			if (leader_target is not None and leader_target.get('health', 0.0) > 0.0 and
 					_distance_2d(position, leader_target['position']) <= 165.0 and
+					abs(float(leader_target['position'][1]) - float(position[1])) <= 11.0 and
+					not self._is_mountain_blocked(position, leader_target['position']) and
 					not self._is_chord_impassable(position, leader_target['position'])):
 				if agent.get('squad_role') == 'rear_guard':
 					rush_target = leader_target['position']

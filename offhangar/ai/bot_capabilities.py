@@ -17,7 +17,7 @@ The client already resolves the real yaw-dependent elevation limits in
 (`offline_battle.py:9955-9971` on the current tree, md5
 ed133703837f83ba32eb43e53328ba96; the number 8589 quoted in the spec and in
 PI_STATE §0.101 is stale).  That helper needs a live `vehicle`, so it cannot be
-reused by the LAN-server / worker branch.  This module does the same job from ONE
+reused by the NET-server / worker branch.  This module does the same job from ONE
 typeDescriptor, caches the result per vehicle name and imports no engine module
 at load time - it runs in the client, in the worker and in headless tests.
 

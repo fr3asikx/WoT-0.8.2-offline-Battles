@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Authority-side adapter for the retail 0.8.2 vehicle physics stack.
 
-The bot director, path planner, combat model and LAN protocol remain Python
+The bot director, path planner, combat model and NET protocol remain Python
 owned.  This module replaces only local rigid-body integration with the
 client's version-locked ``WGVehicleFilter2`` / ``WGVehiclePhysics2`` pair.
 Replicas continue consuming authority snapshots and never create native bot
@@ -2473,7 +2473,7 @@ def _activate_model_provider(mock, state):
 	if chassis is None or entity is None:
 		return False
 	# WGVehicleFilter2 keeps a presentation history on entity.matrix.  Gameplay,
-	# collision and LAN publication use the solved WGVehiclePhysics2 root which
+	# collision and NET publication use the solved WGVehiclePhysics2 root which
 	# offline_battle commits to this persistent matrix every frame.  Binding the
 	# chassis to the delayed entity provider made distant models visibly catch up
 	# by a vehicle length when their Filter output resumed.
@@ -2848,6 +2848,20 @@ def _set_drive_input(state, movement, rotation):
 		state['_drive_verified'] = True
 	state['last_input'] = (movement, rotation)
 	return signals
+
+
+def pre_apply_player_input(mock, throttle, turn):
+	"""Apply player movementSignals BEFORE simulate_frame so frame-1 acceleration has zero 1-frame input lag."""
+	state = getattr(mock, STATE_ATTR, None)
+	if not isinstance(state, dict) or state.get('phase') != 'active':
+		return False
+	try:
+		movement = 1 if throttle > 0.01 else (-1 if throttle < -0.01 else 0)
+		rotation = -1 if turn < -0.01 else (1 if turn > 0.01 else 0)
+		_set_drive_input(state, movement, rotation)
+		return True
+	except Exception:
+		return False
 
 
 def step(player, mock, descriptor, throttle, turn, space_id,
@@ -3276,15 +3290,16 @@ def _bind_fashion_providers(mock, state, fashion):
 				setattr(fashion, _clear_attr, None)
 			except Exception:
 				pass
-		expected = {
-			'movementInfo': state['filter'].movementInfo,
-		}
-		for name in names:
-			setattr(fashion, name, expected[name])
-		for name in names:
-			if getattr(fashion, name, missing) is not expected[name]:
-				raise RuntimeError(
-					'fashion provider readback mismatch: %s' % name)
+		if not bool(getattr(mock, 'isPlayer', False)):
+			expected = {
+				'movementInfo': state['filter'].movementInfo,
+			}
+			for name in names:
+				setattr(fashion, name, expected[name])
+			for name in names:
+				if getattr(fashion, name, missing) is not expected[name]:
+					raise RuntimeError(
+						'fashion provider readback mismatch: %s' % name)
 		state['fashion_detach_blocked'] = False
 		state['bound_fashion'] = fashion
 		try:

@@ -13,6 +13,7 @@ import items
 from debug_utils import LOG_CURRENT_EXCEPTION
 from items import ITEM_TYPE_INDICES, vehicles
 
+from gui.mods.offhangar import career
 from gui.mods.offhangar._constants import REQUEST_CALLBACK_TIME
 from gui.mods.offhangar.command_router import RequestResult
 from gui.mods.offhangar.data import (
@@ -159,6 +160,154 @@ def _offh_deny_purchase_cfg():
 def _unavailable(errorStr='OFFLINE'):
 	return RequestResult(AccountCommands.RES_NOT_AVAILABLE, errorStr, None)
 
+
+
+def handle_buy_premium(fake_server, requestID, cmd, args):
+	"""CMD_PREMIUM (204): Purchase or extend Premium Account for 1, 3, 7, 30, 180, or 360 days."""
+	try:
+		arr = args[0] if len(args) == 1 and isinstance(args[0], (list, tuple)) else args
+		days = 30
+		_prem_prices = {1: 250, 3: 650, 7: 1250, 30: 2500, 180: 13500, 360: 24000}
+		for _v in (arr or ()):
+			try:
+				_iv = int(round(float(_v)))
+				if _iv in _prem_prices:
+					days = _iv
+					break
+			except Exception:
+				pass
+		cost = _prem_prices.get(days, 2500)
+		if career.is_active():
+			# a career pays with gold it really has (the code below never checks)
+			from gui.mods.offhangar.state import get_account_premium_state
+			if get_account_premium_state()['gold'] < cost:
+				return _unavailable('NOT_ENOUGH_GOLD')
+		now_ts = int(time.time())
+		new_gold = 1000000
+		new_attrs = 65535
+		new_expiry = now_ts + int(days) * 86400
+		try:
+			st_all = getOfflineStats()
+			st_sec = st_all.get('stats', {})
+			ac_sec = st_all.get('account', {})
+			cur_gold = int(st_sec.get('gold', ac_sec.get('gold', 1000000)) or 1000000)
+			new_gold = max(0, cur_gold - cost)
+			st_sec['gold'] = new_gold
+			ac_sec['gold'] = new_gold
+			cur_exp = int(ac_sec.get('premiumExpiryTime', st_sec.get('premiumExpiryTime', 0)) or 0)
+			base_exp = max(now_ts, cur_exp)
+			new_expiry = base_exp + int(days) * 86400
+			ac_sec['premiumExpiryTime'] = new_expiry
+			st_sec['premiumExpiryTime'] = new_expiry
+			cur_attrs = int(ac_sec.get('attrs', st_sec.get('attrs', 65534)) or 65534)
+			new_attrs = cur_attrs | 1
+			ac_sec['attrs'] = new_attrs
+			st_sec['attrs'] = new_attrs
+			from gui.mods.offhangar.state import update_account_premium_state
+			update_account_premium_state(premium_expiry_time=new_expiry, gold=new_gold)
+		except Exception:
+			pass
+		try:
+			player = BigWorld.player()
+			if player is not None and hasattr(player, 'stats') and player.stats is not None:
+				cache = getattr(player.stats, '_Stats__cache', None)
+				if isinstance(cache, dict):
+					cache.setdefault('stats', {})['gold'] = new_gold
+					cache.setdefault('stats', {})['attrs'] = new_attrs
+					cache.setdefault('stats', {})['premiumExpiryTime'] = new_expiry
+					cache.setdefault('account', {})['gold'] = new_gold
+					cache.setdefault('account', {})['attrs'] = new_attrs
+					cache.setdefault('account', {})['premiumExpiryTime'] = new_expiry
+		except Exception:
+			pass
+		diff = {
+			'stats': {'gold': new_gold, 'attrs': new_attrs, 'premiumExpiryTime': new_expiry},
+			'account': {'gold': new_gold, 'attrs': new_attrs, 'premiumExpiryTime': new_expiry},
+		}
+		def _refresh_header_prem(_ng=new_gold, _na=new_attrs, _ne=new_expiry):
+			try:
+				from gui.ClientUpdateManager import g_clientUpdateManager
+				g_clientUpdateManager.update({'stats': {'gold': _ng, 'attrs': _na, 'premiumExpiryTime': _ne}, 'account': {'attrs': _na, 'premiumExpiryTime': _ne}})
+			except Exception:
+				pass
+			try:
+				from gui.WindowsManager import g_windowsManager
+				win = getattr(g_windowsManager, 'window', None)
+				if win is not None:
+					if hasattr(win, 'setGold'):
+						win.setGold(_ng)
+					if hasattr(win, 'setAccountsAttrs'):
+						win.setAccountsAttrs(_na, premiumExpiryTime=_ne)
+			except Exception:
+				pass
+		BigWorld.callback(0.05, _refresh_header_prem)
+		return _success_with_update(diff)
+	except Exception:
+		LOG_CURRENT_EXCEPTION()
+		return _success()
+
+
+def handle_buy_slot(fake_server, requestID, cmd, args):
+	"""CMD_BUY_SLOT (205): Buy a garage vehicle slot."""
+	try:
+		st_all = getOfflineStats()
+		st_sec = st_all.get('stats', {})
+		ac_sec = st_all.get('account', {})
+		new_slots = int(ac_sec.get('slots', st_sec.get('slots', 2000)) or 2000) + 1
+		ac_sec['slots'] = new_slots
+		st_sec['slots'] = new_slots
+		try:
+			from gui.mods.offhangar.state import update_account_premium_state
+			update_account_premium_state(slots=new_slots)
+		except Exception:
+			pass
+		return _success_with_update({'stats': {'slots': new_slots}, 'account': {'slots': new_slots}})
+	except Exception:
+		return _success()
+
+
+def handle_buy_berths(fake_server, requestID, cmd, args):
+	"""CMD_BUY_BERTHS (206): Buy barracks berths."""
+	try:
+		st_all = getOfflineStats()
+		st_sec = st_all.get('stats', {})
+		ac_sec = st_all.get('account', {})
+		new_berths = int(ac_sec.get('berths', st_sec.get('berths', 40)) or 40) + 16
+		ac_sec['berths'] = new_berths
+		st_sec['berths'] = new_berths
+		return _success_with_update({'stats': {'berths': new_berths}, 'account': {'berths': new_berths}})
+	except Exception:
+		return _success()
+
+
+def handle_exchange_gold(fake_server, requestID, cmd, args):
+	"""CMD_EXCHANGE (202): Exchange gold to credits."""
+	try:
+		arr = args[0] if len(args) == 1 and isinstance(args[0], (list, tuple)) else args
+		gold_amt = 0
+		for _v in (arr or ()):
+			try:
+				_iv = int(round(float(_v)))
+				if 0 < _iv <= 1000000:
+					gold_amt = _iv
+			except Exception:
+				pass
+		if career.is_active():
+			# checked against the real balance and saved (the code below does neither)
+			paid = _career_money(gold_amt * 400, -gold_amt) if gold_amt else None
+			if paid is None:
+				return _unavailable('NOT_ENOUGH_GOLD')
+			return _success_with_update(dict(paid, account=dict(paid['stats'])))
+		st_all = getOfflineStats()
+		st_sec = st_all.get('stats', {})
+		ac_sec = st_all.get('account', {})
+		new_gold = max(0, int(st_sec.get('gold', 1000000) or 1000000) - gold_amt)
+		new_creds = int(st_sec.get('credits', 100000000) or 100000000) + gold_amt * 400
+		st_sec['gold'] = ac_sec['gold'] = new_gold
+		st_sec['credits'] = ac_sec['credits'] = new_creds
+		return _success_with_update({'stats': {'gold': new_gold, 'credits': new_creds}, 'account': {'gold': new_gold, 'credits': new_creds}})
+	except Exception:
+		return _success()
 
 def handle_unavailable(fake_server, requestID, cmd, args):
 	"""Refuse a purchase/money command honestly instead of reporting success.
@@ -375,7 +524,38 @@ _MODULE_ATTR_BY_TYPE = {
 }
 
 
-def _install_vehicle_module(vehInvID, moduleCompactDescr):
+def _fitted_modules(vehDescr):
+	"""{itemTypeIdx: compactDescr} of the modules fitted on a vehicle descriptor."""
+	fitted = {}
+	for typeName, attr in _MODULE_ATTR_BY_TYPE.items():
+		typeIdx = ITEM_TYPE_INDICES.get(typeName)
+		cd = (getattr(vehDescr, attr, None) or {}).get('compactDescr')
+		if typeIdx is not None and cd:
+			fitted[typeIdx] = cd
+	return fitted
+
+
+def _fitting_change_diff(before, after, depot_count, give_back):
+	"""Inventory diff for a fitting change (before/after from _fitted_modules).
+
+	Every module that came off goes back to the depot, and every module that went on
+	is named with its depot count. The Research page takes getInvItem(cd).pack() for
+	each node whose 'installed' mark flips (techtree/data.py invalidateInstalled); a
+	module it was never told about is None there, the update dies and no check mark
+	is drawn. One install can change two modules (a turret that takes a gun with it).
+	"""
+	diff = None
+	for typeIdx, newCD in after.items():
+		oldCD = before.get(typeIdx)
+		if oldCD == newCD:
+			continue
+		if oldCD:
+			diff = _merge_diff(diff, give_back(oldCD, 1))
+		diff = _merge_diff(diff, {'inventory': {typeIdx: {newCD: depot_count(typeIdx, newCD)}}})
+	return diff
+
+
+def _install_vehicle_module(vehInvID, moduleCompactDescr, gunCompDescr=0):
 	invData = _get_inventory_data()
 	if invData is None:
 		return None
@@ -389,60 +569,21 @@ def _install_vehicle_module(vehInvID, moduleCompactDescr):
 		return None
 	try:
 		vehDescr = vehicles.VehicleDescr(compactDescr=oldCompDescr)
-		# The module coming OFF has to go back to the depot. Without this it was
-		# simply dropped - it read as sold, and only came back after switching views
-		# because the tree rebuilds its list from the vehicle, not the inventory.
-		# A turret swap can force the gun off too; that one returns as well, but
-		# only when it actually changed.
-		_old_cd = None
-		_old_gun_cd = None
-		try:
-			for _tn, _ta in _MODULE_ATTR_BY_TYPE.items():
-				if ITEM_TYPE_INDICES.get(_tn) == itemTypeIdx:
-					_old_cd = (getattr(vehDescr, _ta, None) or {}).get('compactDescr')
-					break
-			if itemTypeIdx == ITEM_TYPE_INDICES.get('vehicleTurret'):
-				_old_gun_cd = vehDescr.gun['compactDescr']
-		except Exception:
-			pass
-		# Auto-upgrade suspension if needed and auto-mount compatible turret when installing a gun
-		try:
-			if vehDescr.type.chassis:
-				_top_chs_cd = vehDescr.type.chassis[-1]['compactDescr']
-				if itemTypeIdx != ITEM_TYPE_INDICES.get('vehicleChassis') and vehDescr.chassis['compactDescr'] != _top_chs_cd:
-					try:
-						vehDescr.installComponent(_top_chs_cd)
-					except Exception:
-						pass
-		except Exception:
-			pass
+		_before = _fitted_modules(vehDescr)
+		# Only what the player asked for goes on: no suspension upgrade and no turret or
+		# gun picked for them. Same checks as the client makes before it asks
+		# (too heavy, gun does not fit the turret), so a refusal here is an honest one.
 		if itemTypeIdx == ITEM_TYPE_INDICES.get('vehicleTurret'):
-			gunCompDescr = vehDescr.gun['compactDescr']
-			turretDescr = vehicles.getDictDescr(moduleCompactDescr)
-			isCompatible = False
-			for gun in turretDescr['guns']:
-				if gun['compactDescr'] == gunCompDescr:
-					isCompatible = True
-					break
-			if not isCompatible:
-				gunCompDescr = turretDescr['guns'][0]['compactDescr']
+			# gunCompDescr 0 keeps the fitted gun; otherwise it is the gun the client
+			# chose from the depot to go on with this turret.
+			mayInstall = vehDescr.mayInstallTurret(moduleCompactDescr, gunCompDescr)
+		else:
+			mayInstall = vehDescr.mayInstallComponent(moduleCompactDescr)
+		if not mayInstall[0]:
+			LOG_DEBUG('Fitting.install.refused', vehInvID, moduleCompactDescr, mayInstall[1])
+			return None
+		if itemTypeIdx == ITEM_TYPE_INDICES.get('vehicleTurret'):
 			vehDescr.installTurret(moduleCompactDescr, gunCompDescr)
-		elif itemTypeIdx == ITEM_TYPE_INDICES.get('vehicleGun'):
-			_gun_fits_cur = any(g['compactDescr'] == moduleCompactDescr for g in vehDescr.turret.get('guns', ()))
-			if _gun_fits_cur:
-				vehDescr.installComponent(moduleCompactDescr)
-			else:
-				_mounted_with_turret = False
-				for _t_list in getattr(vehDescr.type, 'turrets', ()):
-					for _t_d in _t_list:
-						if any(g['compactDescr'] == moduleCompactDescr for g in _t_d.get('guns', ())):
-							vehDescr.installTurret(_t_d['compactDescr'], moduleCompactDescr)
-							_mounted_with_turret = True
-							break
-					if _mounted_with_turret:
-						break
-				if not _mounted_with_turret:
-					vehDescr.installComponent(moduleCompactDescr)
 		else:
 			vehDescr.installComponent(moduleCompactDescr)
 		compDescrs[vehInvID] = vehDescr.makeCompactDescr()
@@ -455,10 +596,10 @@ def _install_vehicle_module(vehInvID, moduleCompactDescr):
 		LOG_DEBUG('Fitting.install.ok', vehInvID, moduleCompactDescr, 'typeIdx', itemTypeIdx)
 		_back = None
 		try:
-			if _old_cd and _old_cd != moduleCompactDescr:
-				_back = _inventory_add_diff(_old_cd, 1)
-			if _old_gun_cd and vehDescr.gun['compactDescr'] != _old_gun_cd:
-				_back = _merge_diff(_back, _inventory_add_diff(_old_gun_cd, 1))
+			_back = _fitting_change_diff(
+				_before, _fitted_modules(vehDescr),
+				lambda typeIdx, cd: (invData.get(typeIdx) or {}).get(cd),
+				_inventory_add_diff)
 		except Exception:
 			LOG_CURRENT_EXCEPTION()
 		
@@ -543,12 +684,16 @@ def _set_shells(vehInvID, values):
 	if len(values) % 2:
 		LOG_DEBUG('Fitting.shells.invalid_pair_count', vehInvID, len(values))
 		return None
+	paid = None
 	if values:
 		shellsLayout = list(values)
 		shells = []
 		for i in xrange(0, len(values), 2):
 			shells.append(abs(values[i]))
 			shells.append(values[i + 1])
+		paid = _career_pay_for_load(vehData, vehInvID, shells=shells)
+		if paid is False:
+			return None
 		turretGun = _current_turret_gun_key(vehInvID)
 		if turretGun is not None:
 			vehData.setdefault('shellsLayout', {})[vehInvID] = {turretGun: shellsLayout}
@@ -563,7 +708,7 @@ def _set_shells(vehInvID, values):
 			}
 		}
 	}
-	return diff
+	return _merge_diff(diff, paid)
 
 
 def _set_equipments(vehInvID, values):
@@ -573,6 +718,9 @@ def _set_equipments(vehInvID, values):
 	_norm_eqs = [abs(int(x or 0)) for x in (values or [])[:3]]
 	while len(_norm_eqs) < 3:
 		_norm_eqs.append(0)
+	paid = _career_pay_for_load(vehData, vehInvID, eqs=_norm_eqs)
+	if paid is False:
+		return None
 	vehData.setdefault('eqs', {})[vehInvID] = list(_norm_eqs)
 	vehData.setdefault('eqsLayout', {})[vehInvID] = list(_norm_eqs)
 	_persist_vehicle(vehInvID)
@@ -585,7 +733,7 @@ def _set_equipments(vehInvID, values):
 			}
 		}
 	}
-	return diff
+	return _merge_diff(diff, paid)
 
 
 def _set_layouts(arr):
@@ -624,16 +772,14 @@ def _set_layouts(arr):
 	if len(shellValues) % 2:
 		LOG_DEBUG('Fitting.layouts.invalid_shell_pair_count', vehInvID, len(shellValues))
 		return None
+	shells = None
 	if shellValues:
 		shellsLayout = list(shellValues)
 		shells = []
 		for i in xrange(0, len(shellValues), 2):
 			shells.append(abs(shellValues[i]))
 			shells.append(shellValues[i + 1])
-		turretGun = _current_turret_gun_key(vehInvID)
-		if turretGun is not None:
-			vehData.setdefault('shellsLayout', {})[vehInvID] = {turretGun: shellsLayout}
-		vehData.setdefault('shells', {})[vehInvID] = shells
+	eqsList = None
 	if eqsValues is not None:
 		if len(eqsValues) == 6 or (len(eqsValues) % 2 == 0 and len(eqsValues) > 3):
 			eqsList = [abs(int(eqsValues[i] or 0)) for i in xrange(0, min(len(eqsValues), 6), 2)]
@@ -641,6 +787,16 @@ def _set_layouts(arr):
 			eqsList = [abs(int(x or 0)) for x in eqsValues[:3]]
 		while len(eqsList) < 3:
 			eqsList.append(0)
+	# nothing is stored before the career has paid for the whole new load
+	paid = _career_pay_for_load(vehData, vehInvID, shells=shells, eqs=eqsList)
+	if paid is False:
+		return None
+	if shells is not None:
+		turretGun = _current_turret_gun_key(vehInvID)
+		if turretGun is not None:
+			vehData.setdefault('shellsLayout', {})[vehInvID] = {turretGun: shellsLayout}
+		vehData.setdefault('shells', {})[vehInvID] = shells
+	if eqsList is not None:
 		vehData.setdefault('eqsLayout', {})[vehInvID] = list(eqsList)
 		vehData.setdefault('eqs', {})[vehInvID] = list(eqsList)
 	_persist_vehicle(vehInvID)
@@ -655,7 +811,7 @@ def _set_layouts(arr):
 			}
 		}
 	}
-	return diff
+	return _merge_diff(diff, paid)
 
 
 def _change_vehicle_setting(vehInvID, setting, isOn):
@@ -729,7 +885,10 @@ def handle_buy_item(fake_server, requestID, cmd, args):
 		requestID, cmd, label, count))
 	diff = None
 	if compactDescr:
-		diff = _inventory_add_diff(compactDescr, count)
+		paid = _career_pay_for_item(compactDescr, count, len(args) > 3 and args[3])
+		if paid is False:
+			return _unavailable('BUY_ITEM_REFUSED')
+		diff = _merge_diff(_inventory_add_diff(compactDescr, count), paid)
 		if diff:
 			LOG_DEBUG('Shop.buyItem.ok', compactDescr, count)
 		else:
@@ -772,9 +931,12 @@ def handle_buy_and_equip_item(fake_server, requestID, cmd, args):
 		requestID, cmd, label, vehInvID))
 	diff = None
 	if compactDescr:
+		paid = _career_pay_for_item(compactDescr, 1)
+		if paid is False:
+			return _unavailable('BUY_ITEM_REFUSED')
 		# Buy (adds to inventory + its diff) AND equip, then merge both diffs
 		# so the client learns the item is BOTH owned and installed.
-		inv_diff = _inventory_add_diff(compactDescr, 1)
+		inv_diff = _merge_diff(_inventory_add_diff(compactDescr, 1), paid)
 		itemTypeIdx = _get_item_type_idx(compactDescr)
 		if itemTypeIdx == ITEM_TYPE_INDICES.get('optionalDevice'):
 			equip_diff = _equip_optional_device(vehInvID, compactDescr, slotIdx)
@@ -786,7 +948,8 @@ def handle_buy_and_equip_item(fake_server, requestID, cmd, args):
 				eqs[slotIdx] = compactDescr
 			equip_diff = _set_equipments(vehInvID, eqs)
 		else:
-			equip_diff = _install_vehicle_module(vehInvID, compactDescr)
+			# stock format carries the gun for a turret swap as the 6th value
+			equip_diff = _install_vehicle_module(vehInvID, compactDescr, arr[5] if len(arr) > 5 else 0)
 		diff = _merge_diff(inv_diff, equip_diff)
 	LOG_DEBUG('PURCHASE.buy_equip.dispatch_done req=%s kind=%s updated=%s' % (
 		requestID, label, bool(diff)))
@@ -798,13 +961,14 @@ def handle_buy_and_equip_item(fake_server, requestID, cmd, args):
 
 def handle_equip_module(fake_server, requestID, cmd, args):
 	"""CMD_EQUIP (101): install a vehicle module already owned in inventory.
-	Args: (vehInvID, moduleCompactDescr, 0)
+	Args: (vehInvID, moduleCompactDescr, gunCompactDescr) - the third is 0 except
+	for a turret that takes another gun with it (Inventory.equipTurret).
 	"""
 	if len(args) >= 2:
 		vehInvID = args[0]
 		moduleCD = args[1]
 		if moduleCD:
-			diff = _install_vehicle_module(vehInvID, moduleCD)
+			diff = _install_vehicle_module(vehInvID, moduleCD, args[2] if len(args) > 2 else 0)
 			if not diff:
 				return _unavailable('MODULE_EQUIP_FAILED')
 			return _success_with_update(diff)
@@ -841,6 +1005,8 @@ def handle_equip_equipments(fake_server, requestID, cmd, args):
 		diff = _set_equipments(arr[0], list(arr[1:]))
 		LOG_DEBUG('PURCHASE.consumables_equip.dispatch_done req=%s updated=%s' % (
 			requestID, bool(diff)))
+		if diff is None and career.is_active():
+			return _unavailable('NOT_ENOUGH_CREDITS')
 		return _success_with_update(diff)
 	LOG_DEBUG('PURCHASE.consumables_equip.invalid req=%s argc=%s' % (requestID, len(arr)))
 	return _success()
@@ -943,7 +1109,7 @@ def handle_sync_shop(fake_server, requestID, cmd, args):
 		'sellPriceModif': 0.5,
 		'dropSkillsCost': [(0, 0), (0, 10000), (0, 20000), (1, 0)],
 		'tankmanCost': [(0, 0), (0, 200000), (0, 400000), (50, 0)],
-		'premiumCost': {},
+		'premiumCost': {1: 250, 3: 650, 7: 1250, 30: 2500, 180: 13500, 360: 24000},
 		'isEnabledBuyingGoldShellsForCredits': True,
 		'isEnabledBuyingGoldEqsForCredits': True,
 		'tradeFees': {'selling': 0.5},
@@ -1057,7 +1223,9 @@ def _tman_add_skill(tmanInvID, skillName):
 		if isinstance(skillName, (int, long)):
 			skillName = items.tankmen.SKILL_NAMES[skillName]
 		tDescr = items.tankmen.TankmanDescr(compactDescr=compDescrs[tmanInvID])
-		tDescr.addXP(10000000)
+		if not career.is_active():
+			# a career crew learns from the experience it has, nothing is given
+			tDescr.addXP(10000000)
 		tDescr.addSkill(skillName)
 		compDescrs[tmanInvID] = tDescr.makeCompactDescr()
 		save_item_state(invData, ITEM_TYPE_INDICES['tankman'])
@@ -1090,12 +1258,16 @@ def _tman_drop_skills(tmanInvID):
 	try:
 		import items.tankmen
 		tDescr = items.tankmen.TankmanDescr(compactDescr=compDescrs[tmanInvID])
-		try:
-			tDescr.dropSkills(0.0)
-		except TypeError:
-			tDescr.dropSkills()
-		# Add back enough XP to let them re-select skills immediately
-		tDescr.addXP(10000000)
+		if career.is_active():
+			# a career crew keeps the experience its skills were worth, and gets no more
+			tDescr.dropSkills(1.0)
+		else:
+			try:
+				tDescr.dropSkills(0.0)
+			except TypeError:
+				tDescr.dropSkills()
+			# Add back enough XP to let them re-select skills immediately
+			tDescr.addXP(10000000)
 		compDescrs[tmanInvID] = tDescr.makeCompactDescr()
 		save_item_state(invData, ITEM_TYPE_INDICES['tankman'])
 		LOG_DEBUG('Fitting.tmanDropSkills.ok', tmanInvID)
@@ -1104,6 +1276,342 @@ def _tman_drop_skills(tmanInvID):
 	except Exception:
 		LOG_CURRENT_EXCEPTION()
 	return None
+
+# --- career mode (core/career.py): research, tank trade, paid items ----------------
+# On the default server these commands keep the answer they always had (handle_unknown).
+
+_CAREER_GOLD_TO_CREDITS = 400  # exchangeRateForShellsAndEqs of the offline shop
+
+
+def _career_price(compactDescr):
+	"""(credits, gold) shop price of a tank type or an item; None if the shop has none."""
+	try:
+		itemTypeIdx, nationIdx, compID = vehicles.parseIntCompactDescr(compactDescr)
+		prices = getOfflineShopItems().get(nationIdx, {}).get(itemTypeIdx, ({},))[0]
+		price = prices.get(compID if itemTypeIdx == ITEM_TYPE_INDICES['vehicle'] else compactDescr)
+		if price is not None:
+			return int(price[0]), int(price[1])
+	except Exception:
+		LOG_CURRENT_EXCEPTION()
+	return None
+
+
+def _career_money(credits=0, gold=0):
+	"""Add to (or with negative numbers take from) the career's credits and gold.
+	Returns the stats diff with the new balances, or None if there is not enough."""
+	from gui.mods.offhangar.state import get_account_premium_state, update_account_premium_state
+	money = get_account_premium_state()
+	credits, gold = money['credits'] + int(credits), money['gold'] + int(gold)
+	if credits < 0 or gold < 0:
+		return None
+	update_account_premium_state(credits=credits, gold=gold)
+	return {'stats': {'credits': credits, 'gold': gold}}
+
+
+def _career_pay_for_item(compactDescr, count, goldForCredits=False):
+	"""Charge the shop price in a career. Returns the stats diff to send, None on the
+	default server (nothing to pay), False when the purchase is refused."""
+	if not career.is_active():
+		return None
+	price = _career_price(compactDescr)
+	if price is None:
+		return False
+	credits, gold = price
+	if gold and goldForCredits:
+		# gold shells and consumables bought at the credits rate
+		credits, gold = credits + gold * _CAREER_GOLD_TO_CREDITS, 0
+	if _get_item_type_idx(compactDescr) in _VEHICLE_MODULE_TYPES and compactDescr not in career.unlocks():
+		return False
+	count = max(1, int(count or 1))
+	return _career_money(-credits * count, -gold * count) or False
+
+
+def _career_change_supplies(changes):
+	"""Shells and consumables going onto a tank (+n) or coming off it (-n), as
+	{compactDescr: n}. What goes on is taken from the depot first and the rest is
+	bought at the shop price (gold priced items at the credits rate); what comes off
+	goes to the depot. Returns (diff for the client, credits spent), or None when the
+	player cannot afford it - then nothing has changed."""
+	invData = _get_inventory_data()
+	if invData is None:
+		return None
+	plan = []
+	cost = 0
+	for compactDescr, delta in changes.items():
+		if not compactDescr or not delta:
+			continue
+		itemTypeIdx = _get_item_type_idx(compactDescr)
+		bucket = invData.setdefault(itemTypeIdx, {})
+		have = int(bucket.get(compactDescr, 0) or 0)
+		missing = max(0, delta - have)
+		if missing:
+			price = _career_price(compactDescr)
+			if price is None:
+				return None
+			cost += (price[0] + price[1] * _CAREER_GOLD_TO_CREDITS) * missing
+		plan.append((itemTypeIdx, bucket, compactDescr, max(0, have - delta)))
+	paid = _career_money(-cost)
+	if paid is None:
+		return None
+	depot = {}
+	for itemTypeIdx, bucket, compactDescr, left in plan:
+		if left:
+			bucket[compactDescr] = left
+		else:
+			bucket.pop(compactDescr, None)
+		depot.setdefault(itemTypeIdx, {})[compactDescr] = left or None
+	for itemTypeIdx in depot:
+		save_item_state(invData, itemTypeIdx)
+	return _merge_diff({'inventory': depot} if depot else None, paid), cost
+
+
+def _career_pay_for_load(vehData, vehInvID, shells=None, eqs=None):
+	"""A career tank's new load is paid for before it is stored. `shells` is the flat
+	[compactDescr, count, ...] list and `eqs` the three consumable slots about to be
+	written (None = unchanged). Returns the diff to send along, None on the default
+	server (nothing to pay), False when the player cannot afford the difference."""
+	if not career.is_active():
+		return None
+	changes = {}
+	def count(items, sign):
+		for compactDescr, n in items:
+			if compactDescr:
+				changes[compactDescr] = changes.get(compactDescr, 0) + sign * int(n or 0)
+	def pairs(flat):
+		flat = flat or []
+		return [(abs(flat[i]), flat[i + 1]) for i in xrange(0, len(flat) - 1, 2)]
+	if shells is not None:
+		count(pairs(shells), 1)
+		count(pairs(vehData.get('shells', {}).get(vehInvID)), -1)
+	if eqs is not None:
+		count([(cd, 1) for cd in eqs], 1)
+		count([(abs(int(cd or 0)), 1) for cd in (vehData.get('eqs', {}).get(vehInvID) or [])], -1)
+	res = _career_change_supplies(changes)
+	return False if res is None else res[0]
+
+
+def career_settle_battle(vehCD, ammo_left, used_slots):
+	"""Career, right after a battle: the shells fired and the consumables used are gone
+	from the tank. They come back by themselves only where the player has switched on
+	the tank's automatic resupply (the two check boxes of the Service window), and then
+	they are paid for. ammo_left = shells left per shell type in the order the tank
+	carries them, used_slots = consumable slots (0..2) used up.
+	Returns (credits for ammunition, credits for consumables, diff for the client)."""
+	vehData = _get_vehicle_data()
+	ids = _career_inv_ids([vehCD])
+	if vehData is None or not ids:
+		return 0, 0, None
+	vehInvID = ids[0]
+	flags = int(vehData.get('settings', {}).get(vehInvID, 0) or 0)
+	shells = list(vehData.get('shells', {}).get(vehInvID) or [])
+	ammoCost = 0
+	diff = None
+	for i, left in enumerate(ammo_left):
+		pos = 2 * i + 1
+		if pos >= len(shells) or left is None:
+			continue
+		left = max(0, int(left))
+		fired = int(shells[pos] or 0) - left
+		if fired <= 0:
+			continue
+		bought = None
+		if flags & AccountCommands.VEHICLE_SETTINGS_FLAG.AUTO_LOAD:
+			bought = _career_change_supplies({abs(shells[pos - 1]): fired})
+		if bought is None:
+			shells[pos] = left
+		else:
+			ammoCost += bought[1]
+			diff = _merge_diff(diff, bought[0])
+	eqs = list(vehData.get('eqs', {}).get(vehInvID) or [])
+	equipCost = 0
+	for slot in used_slots:
+		if not 0 <= slot < len(eqs) or not eqs[slot]:
+			continue
+		bought = None
+		if flags & AccountCommands.VEHICLE_SETTINGS_FLAG.AUTO_EQUIP:
+			bought = _career_change_supplies({abs(int(eqs[slot])): 1})
+		if bought is None:
+			eqs[slot] = 0
+		else:
+			equipCost += bought[1]
+			diff = _merge_diff(diff, bought[0])
+	vehData.setdefault('shells', {})[vehInvID] = shells
+	vehData.setdefault('eqs', {})[vehInvID] = eqs
+	_persist_vehicle(vehInvID)
+	return ammoCost, equipCost, _merge_diff(diff, {'inventory': {ITEM_TYPE_INDICES['vehicle']: {
+		'shells': {vehInvID: shells}, 'eqs': {vehInvID: eqs}}}})
+
+
+def _career_vehicle_diff(vehInvID, inventory):
+	"""Inventory diff with everything `inventory` holds about one tank and its crew."""
+	vehIdx, tmanIdx = ITEM_TYPE_INDICES['vehicle'], ITEM_TYPE_INDICES['tankman']
+	vehData, tmanData = inventory.get(vehIdx, {}), inventory.get(tmanIdx, {})
+	crew = [t for t in (vehData.get('crew', {}).get(vehInvID) or ()) if t is not None]
+	return {'inventory': {
+		vehIdx: dict((field, {vehInvID: values[vehInvID]})
+			for field, values in vehData.items() if isinstance(values, dict) and vehInvID in values),
+		tmanIdx: dict((field, dict((t, values[t]) for t in crew if t in values))
+			for field, values in tmanData.items() if isinstance(values, dict)),
+	}}
+
+
+def _career_removed(diff):
+	"""The same diff with every value None: the client drops those keys."""
+	return {'inventory': dict(
+		(typeIdx, dict((field, dict.fromkeys(values)) for field, values in fields.items()))
+		for typeIdx, fields in diff['inventory'].items())}
+
+
+def _career_inv_ids(vehCDs):
+	"""Inventory ids of the garage tanks whose type is in vehCDs."""
+	compDescrs = (_get_vehicle_data() or {}).get('compDescr', {})
+	return [vehInvID for vehInvID, strCD in compDescrs.items()
+		if vehicles.getVehicleType(strCD).compactDescr in vehCDs]
+
+
+def career_tank_in_battle(vehInvID):
+	"""True for a career tank that is still in the battle its player walked out of: it
+	cannot start another one (offline_battle.begin_offline_battle_queue)."""
+	return career.is_active() and vehInvID in _career_inv_ids(career.locks())
+
+
+def career_lock(vehCD):
+	"""Called by career.lock_vehicle while its player leaves the battle. The account keeps
+	its inventory from before the battle, so the lock has to be put in there: the garage
+	that loads next then shows the tank as 'in battle'."""
+	inventory = getattr(BigWorld.player(), 'inventory', None)
+	ids = _career_inv_ids([vehCD])
+	if inventory is not None and ids:
+		inventory.synchronize(False, {'cache': {'vehsLock': dict.fromkeys(ids, AccountCommands.LOCK_REASON.ON_ARENA)}})
+
+
+def career_train_crew(vehCD, xp):
+	"""Career: every crew member of the tank gets the battle's experience (the game's
+	own TankmanDescr turns it into skill levels). Returns the inventory diff with the
+	changed tankmen, or None when nobody was trained."""
+	import items.tankmen
+	invData = _get_inventory_data()
+	ids = _career_inv_ids([vehCD])
+	if invData is None or not ids or int(xp or 0) <= 0:
+		return None
+	tmanIdx = ITEM_TYPE_INDICES['tankman']
+	compDescrs = invData.get(tmanIdx, {}).get('compDescr', {})
+	changed = {}
+	for tmanInvID in ((_get_vehicle_data() or {}).get('crew', {}).get(ids[0]) or ()):
+		if tmanInvID in compDescrs:
+			tDescr = items.tankmen.TankmanDescr(compactDescr=compDescrs[tmanInvID])
+			tDescr.addXP(int(xp))
+			compDescrs[tmanInvID] = changed[tmanInvID] = tDescr.makeCompactDescr()
+	if not changed:
+		return None
+	save_item_state(invData, tmanIdx)
+	return {'inventory': {tmanIdx: {'compDescr': changed}}}
+
+
+def career_finish_battle(vehCD, earned):
+	"""Called by career.release_due when the battle a player walked out of is over:
+	book what he earned (kept back since he left), take the used supplies off the
+	tank, drop its 'in battle' lock and tell the client all of it in one update.
+	Returns (credits for ammunition, credits for consumables)."""
+	from gui.mods.offhangar.state import get_account_premium_state
+	ids = _career_inv_ids([vehCD])
+	diff = {'cache': {'vehsLock': dict.fromkeys(ids)}}
+	ammoCost = equipCost = 0
+	if earned:
+		career.book_battle(vehCD, earned['xp'], earned['free_xp'], earned['credits'], earned['repair'])
+		ammoCost, equipCost, supplies = career_settle_battle(vehCD, earned['ammo_left'], earned['used_slots'])
+		diff = _merge_diff(diff, supplies)
+		diff = _merge_diff(diff, career_train_crew(vehCD, earned['xp']))
+		money = get_account_premium_state()
+		diff = _merge_diff(diff, {'stats': {
+			'credits': money['credits'], 'gold': money['gold'], 'freeXP': money['freeXP'],
+			'vehTypeXP': {vehCD: career.veh_xp().get(vehCD, 0)}}})
+	if ids:
+		_success_with_update(diff)
+	return ammoCost, equipCost
+
+
+def handle_unlock(fake_server, requestID, cmd, args):
+	"""CMD_UNLOCK (201): research. Args: (vehTypeCompDescr, unlockIdx, 0)."""
+	if not career.is_active():
+		return handle_unknown(fake_server, requestID, cmd, args)
+	from gui.mods.offhangar.state import get_account_premium_state, update_account_premium_state
+	res = career.unlock(args[0], args[1], get_account_premium_state()['freeXP']) if len(args) >= 2 else None
+	if res is None:
+		return _unavailable('UNLOCK_REFUSED')
+	unlocked, vehXP, freeXP, isElite = res
+	update_account_premium_state(free_xp=freeXP)
+	stats = {'unlocks': unlocked, 'vehTypeXP': {args[0]: vehXP}, 'freeXP': freeXP}
+	if isElite:
+		stats['eliteVehicles'] = set([args[0]])
+	return _success_with_update({'stats': stats})
+
+
+def handle_buy_vehicle(fake_server, requestID, cmd, args):
+	"""CMD_BUY_VEHICLE (301). Args: (shopRev, vehTypeCompDescr, flags, tmanCostTypeIdx).
+	The tank comes with the crew every offline tank has; the crew options are ignored."""
+	if not career.is_active():
+		return handle_unknown(fake_server, requestID, cmd, args)
+	from gui.mods.offhangar.state import get_account_premium_state
+	vehCD = args[1] if len(args) > 1 else 0
+	price = _career_price(vehCD) if vehCD else None
+	# price[1]: premium tanks (gold) are not part of the career for now
+	if price is None or price[1] or get_account_premium_state()['credits'] < price[0] or not career.buy_vehicle(vehCD):
+		return _unavailable('BUY_VEHICLE_REFUSED')
+	paid = _career_money(-price[0])
+	inventory = getOfflineInventory()['inventory']
+	for vehInvID, strCD in inventory[ITEM_TYPE_INDICES['vehicle']]['compDescr'].items():
+		if vehicles.getVehicleType(strCD).compactDescr == vehCD:
+			return _success_with_update(_merge_diff(_career_vehicle_diff(vehInvID, inventory), paid))
+	return _unavailable('BUY_VEHICLE_REFUSED')
+
+
+def handle_sell_vehicle(fake_server, requestID, cmd, args):
+	"""CMD_SELL_VEHICLE (304). Args: ([shopRev, vehInvID, flags, ...],). The tank goes
+	with crew and fitting for half its shop price; the fitted modules are not paid out."""
+	if not career.is_active():
+		return handle_unknown(fake_server, requestID, cmd, args)
+	arr = args[0] if len(args) == 1 and isinstance(args[0], (list, tuple)) else args
+	inventory = _get_inventory_data()
+	vehInvID = arr[1] if len(arr) > 1 else None
+	strCD = (_get_vehicle_data() or {}).get('compDescr', {}).get(vehInvID)
+	if not strCD:
+		return _unavailable('SELL_VEHICLE_REFUSED')
+	vehCD = vehicles.getVehicleType(strCD).compactDescr
+	diff = _career_removed(_career_vehicle_diff(vehInvID, inventory))
+	if not career.sell_vehicle(vehCD, vehInvID):
+		return _unavailable('SELL_VEHICLE_REFUSED')
+	price = _career_price(vehCD) or (0, 0)
+	result = _success_with_update(_merge_diff(diff, _career_money(int(price[0] * career.SELL_PRICE_FACTOR))))
+	# the saved barracks must forget the crew too, or the next login brings it back
+	save_item_state(inventory, ITEM_TYPE_INDICES['tankman'])
+	return result
+
+
+def handle_sell_item(fake_server, requestID, cmd, args):
+	"""CMD_SELL_ITEM (305). Args: (shopRev, itemTypeIdx, compactDescr, count)."""
+	if not career.is_active():
+		return handle_unknown(fake_server, requestID, cmd, args)
+	invData = _get_inventory_data()
+	if invData is None or len(args) < 4:
+		return _unavailable('SELL_ITEM_REFUSED')
+	itemTypeIdx, compactDescr, count = args[1], args[2], int(args[3] or 0)
+	bucket = invData.get(itemTypeIdx)
+	have = int(bucket.get(compactDescr, 0) or 0) if isinstance(bucket, dict) else 0
+	price = _career_price(compactDescr)
+	if price is None or not 0 < count <= have:
+		return _unavailable('SELL_ITEM_REFUSED')
+	left = have - count
+	if left:
+		bucket[compactDescr] = left
+	else:
+		del bucket[compactDescr]
+	save_item_state(invData, itemTypeIdx)
+	# an item that costs gold sells for credits at the exchange rate, like in the game
+	value = int((price[0] + price[1] * _CAREER_GOLD_TO_CREDITS) * career.SELL_PRICE_FACTOR) * count
+	return _success_with_update(_merge_diff(
+		{'inventory': {itemTypeIdx: {compactDescr: left or None}}}, _career_money(value)))
+
 
 def configure_router(router):
 	global _ACCOUNT_CMD_INDEX
@@ -1171,9 +1679,21 @@ def configure_router(router):
 	# Real money commands of THIS client, resolved by name so a future client cannot
 	# shift them. Registered BEFORE the prebattle ones: the router keeps the first
 	# registration for an id (command_router.py:24-27).
+	for _pname, _phandler in (
+		('CMD_PREMIUM', handle_buy_premium),
+		('CMD_BUY_SLOT', handle_buy_slot),
+		('CMD_BUY_BERTHS', handle_buy_berths),
+		('CMD_EXCHANGE', handle_exchange_gold),
+		('CMD_UNLOCK', handle_unlock),
+		('CMD_BUY_VEHICLE', handle_buy_vehicle),
+		('CMD_SELL_VEHICLE', handle_sell_vehicle),
+		('CMD_SELL_ITEM', handle_sell_item),
+	):
+		_pid = getattr(AccountCommands, _pname, None)
+		if _pid is not None and _pid != CMD_ENQUEUE_RANDOM:
+			router.register(_pid, _phandler)
 	if _offh_deny_purchase_cfg():
-		for _pname in ('CMD_EXCHANGE', 'CMD_FREE_XP_CONV', 'CMD_PREMIUM', 'CMD_BUY_SLOT',
-				'CMD_BUY_BERTHS'):
+		for _pname in ('CMD_FREE_XP_CONV',):
 			_pid = getattr(AccountCommands, _pname, None)
 			if _pid is None:
 				continue

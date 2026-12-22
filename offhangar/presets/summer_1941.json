@@ -1,0 +1,9 @@
+{
+  "title": {"en": "Summer 1941: light tanks", "ru": "Лето 1941: лёгкие танки"},
+  "description": {"en": "BT-7, T-26 and T-28 against the early panzers. Best played in a BT-7 or T-28.", "ru": "БТ-7, Т-26 и Т-28 против ранних «панцеров». Лучше всего на БТ-7 или Т-28."},
+  "map": "02_malinovka",
+  "gameplay": "ctf",
+  "reward_factor": 1.3,
+  "allies": ["ussr:BT-7", "ussr:BT-7", "ussr:BT-7", "ussr:BT-7", "ussr:T-26", "ussr:T-26", "ussr:T-26", "ussr:T-26", "ussr:T-28", "ussr:T-28"],
+  "enemies": ["germany:PzIII", "germany:PzIII", "germany:PzIII", "germany:PzIII", "germany:PzII", "germany:PzII", "germany:PzII", "germany:Pz38t", "germany:Pz38t", "germany:Pz38t", "germany:PzIV", "germany:PzIV"]
+}

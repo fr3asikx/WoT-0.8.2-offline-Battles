@@ -60,8 +60,26 @@ VEHICLE_FIELDS = (
 )
 
 
+def _default_account_meta():
+	import time
+	try:
+		from gui.mods.offhangar import career
+		if career.is_active():
+			return career.start_account_meta()
+	except Exception:
+		LOG_CURRENT_EXCEPTION()
+	return {
+		'premiumExpiryTime': int(time.time()) + 7 * 86400,
+		'gold': 1000000,
+		'credits': 100000000,
+		'freeXP': 100000000,
+		'slots': 2000,
+		'berths': 40,
+	}
+
+
 def _default_state():
-	return {'version': STATE_VERSION, 'vehicles': {}, 'items': {}}
+	return {'version': STATE_VERSION, 'vehicles': {}, 'items': {}, 'account_meta': _default_account_meta()}
 
 
 def _fallback_root_state_path():
@@ -87,6 +105,16 @@ def _migrate_state(state):
 	if not isinstance(state.get('items'), dict):
 		state['items'] = {}
 		changed = True
+	if not isinstance(state.get('account_meta'), dict):
+		state['account_meta'] = _default_account_meta()
+		changed = True
+	else:
+		_am = state['account_meta']
+		_def_am = _default_account_meta()
+		for _k_am, _v_am in _def_am.items():
+			if _k_am not in _am or _am[_k_am] is None:
+				_am[_k_am] = _v_am
+				changed = True
 	if state.get('version') != STATE_VERSION:
 		state['version'] = STATE_VERSION
 		changed = True
@@ -335,3 +363,53 @@ def load_selected_vehicle():
 	except Exception:
 		pass
 	return None
+
+
+def get_account_premium_state():
+	'''Return per-account saved premiumExpiryTime, active attrs (65535 if active else 65534), gold, credits, freeXP, slots, berths.'''
+	import time
+	now_ts = int(time.time())
+	state = load_state()
+	meta = state.get('account_meta')
+	if not isinstance(meta, dict):
+		meta = _default_account_meta()
+		state['account_meta'] = meta
+		save_state(state)
+	exp_ts = int(meta.get('premiumExpiryTime', 0) or 0)
+	is_prem = bool(exp_ts > now_ts)
+	# ACCOUNT_ATTR.PREMIUM is bit 0 (1): 65535 when Premium is active, 65534 when expired
+	attrs = 65535 if is_prem else 65534
+	return {
+		'premiumExpiryTime': exp_ts if is_prem else 0,
+		'rawExpiryTime': exp_ts,
+		'isPremium': is_prem,
+		'attrs': attrs,
+		'gold': int(meta.get('gold', 1000000) or 0),
+		'credits': int(meta.get('credits', 100000000) or 0),
+		'freeXP': int(meta.get('freeXP', 100000000) or 0),
+		'slots': int(meta.get('slots', 2000) or 2000),
+		'berths': int(meta.get('berths', 40) or 40),
+	}
+
+
+def update_account_premium_state(premium_expiry_time=None, gold=None, credits=None, free_xp=None, slots=None, berths=None):
+	'''Persist updated premium expiry timestamp and account currency/slots to the active profile STATE_FILE.'''
+	state = load_state()
+	meta = state.get('account_meta')
+	if not isinstance(meta, dict):
+		meta = _default_account_meta()
+		state['account_meta'] = meta
+	if premium_expiry_time is not None:
+		meta['premiumExpiryTime'] = int(premium_expiry_time)
+	if gold is not None:
+		meta['gold'] = max(0, int(gold))
+	if credits is not None:
+		meta['credits'] = max(0, int(credits))
+	if free_xp is not None:
+		meta['freeXP'] = max(0, int(free_xp))
+	if slots is not None:
+		meta['slots'] = max(1, int(slots))
+	if berths is not None:
+		meta['berths'] = max(1, int(berths))
+	save_state(state)
+	return get_account_premium_state()

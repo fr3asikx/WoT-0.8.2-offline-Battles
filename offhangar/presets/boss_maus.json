@@ -1,0 +1,10 @@
+{
+  "title": {"en": "Boss raid: the 21 000 HP Maus", "ru": "Рейд на босса: «Маус» на 21 000 HP"},
+  "description": {"en": "You and six tier VIII heavies hunt one Maus with seven times its hit points.", "ru": "Вы и шесть тяжёлых танков VIII уровня охотитесь на один «Маус» с семикратным запасом прочности."},
+  "map": "04_himmelsdorf",
+  "gameplay": "ctf",
+  "reward_factor": 2.0,
+  "allies": ["ussr:IS-3", "germany:PzVIB_Tiger_II", "usa:T32", "ussr:IS-3", "germany:PzVIB_Tiger_II", "usa:T32"],
+  "enemies": ["germany:Maus"],
+  "boss": {"side": "enemies", "index": 0, "hp_factor": 7.0}
+}

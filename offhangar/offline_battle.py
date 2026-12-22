@@ -128,10 +128,60 @@ def _offh_roll_bot_tier(level=None):
 	return 'hard'
 
 
+def _offh_match_cfg():
+	try:
+		from gui.mods.offhangar._constants import CONFIG_OPTIONS as _MO_CFG
+		return _MO_CFG
+	except Exception:
+		return {}
+
+
+def _offh_bot_tier_for_team(team, player_team):
+	"""Difficulty tier of one auto-spawned bot: bot_difficulty_allies / _enemies
+	(easy, medium, hard, mixed). Anything unreadable is the shipped 'hard'."""
+	try:
+		import random as _bt_rnd
+		from gui.mods.offhangar import match_options as _mo_bt
+		return _mo_bt.roll_tier(
+			_mo_bt.difficulty_setting(_offh_match_cfg(), _mo_bt.side_of(team, player_team)),
+			_bt_rnd.random())
+	except Exception:
+		return 'hard'
+
+
+def _offh_match_preset():
+	"""Active battle preset (config battle_preset), or None."""
+	try:
+		import os as _mp_os
+		from gui.mods.offhangar import match_options as _mo_mp
+		from gui.mods.offhangar import paths as _mp_paths
+		return _mo_mp.load_preset(
+			_offh_match_cfg(), _mp_os.path.join(_mp_paths.mod_dir(), 'presets'))
+	except Exception:
+		return None
+
+
+def _offh_bot_clan_tag(name):
+	"""Clan tag of a bot nickname when config bot_clan_tags is on, else ''."""
+	try:
+		from gui.mods.offhangar import match_options as _mo_ct
+		tag = _mo_ct.clan_tag(name, _offh_match_cfg())
+		if tag:
+			# Hall-of-fame bots carry real people's nicknames: no invented tag for them.
+			from gui.mods.offhangar import cbt_profiles_and_locale as _cbt_ct
+			if _cbt_ct.get_cbt_veteran_by_name(name) is not None:
+				return ''
+		return tag
+	except Exception:
+		return ''
+
+
 def _offh_roll_crew_level(tier=None):
 	try:
 		import random
-		return random.uniform(1.15, 1.22)
+		from gui.mods.offhangar import match_options as _mo_cl
+		_cl_lo, _cl_hi = _mo_cl.crew_level_range(tier)
+		return random.uniform(_cl_lo, _cl_hi)
 	except Exception:
 		return 1.18
 
@@ -574,7 +624,7 @@ def _offh_apply_bot_loadout(td, forced_tier=None):
 			're-roll - this td is shared/cached' % (_veh_name, str(td._offh_tier)))
 		return  # already loaded out for this battle & difficulty
 	_veh_lvl = getattr(getattr(td, 'type', None), 'level', None) or getattr(td, 'level', 5)
-	tier = 'hard'
+	tier = forced_tier if forced_tier in ('easy', 'medium', 'hard') else 'hard'
 	try:
 		td._offh_tier = tier
 		td._offh_tier_stamp = _ld_stamp
@@ -2589,6 +2639,8 @@ def _offh_chat_send(vid, text, common=False, event='?', target=None):
 			ch = (getattr(_cs_cm, 'battleTeamChannelID', 1) if _cs_cm is not None else 1) or 1
 		if isinstance(text, unicode):
 			text = text.encode('utf-8')
+		if not text or not str(text).strip():
+			return False
 		now = _cs_time.time()
 		bc = {'requestID': 0, 'action': CHAT_ACTIONS.broadcast.index(),
 			'actionResponse': CHAT_RESPONSES.success.index(), 'channel': ch,
@@ -2604,7 +2656,7 @@ def _offh_chat_send(vid, text, common=False, event='?', target=None):
 			fn(bc)
 		finally:
 			st['sending'] = False
-		LOG_NOTE('BOT_CHAT id=%s ev=%s common=%s text=%r' % (str(vid), event, str(bool(common)), text))
+		LOG_DEBUG('BOT_CHAT id=%s ev=%s common=%s text=%r' % (str(vid), event, str(bool(common)), text))
 		return True
 	except Exception as _cs_err:
 		LOG_NOTE('BOT_CHAT_ERR %r' % (_cs_err,))
@@ -3002,6 +3054,193 @@ def _offh_bot_chatter_advice(advisory):
 		pass
 
 
+# ---- chat commands (issue #3) -------------------------------------------------
+# /restart_ai works in every battle; the test tools need config trainer_mode.
+
+def _offh_restart_bot_ai(player):
+	"""Rebuild the bot planner and navigator and drop every bot's cached orders -
+	the state a fresh battle starts with. Bots keep position, HP and gun; the
+	next AI tick registers and routes them again, which frees a bot that is
+	stuck or spinning."""
+	old_director = globals().get('g_offh_bot_director')
+	globals()['g_offh_bot_director'] = None
+	globals().pop('g_offh_terrain_navigator', None)
+	globals()['g_offh_ai_navigation_disabled'] = False
+	driver = globals().get('g_offh_local_driver')
+	if driver is not None:
+		try:
+			driver.states.clear()
+		except Exception:
+			pass
+	player_vid = getattr(player, 'playerVehicleID', -1)
+	count = 0
+	for vid, mock in list((globals().get('G_MOCK_VEHICLES', {}) or {}).items()):
+		if mock is None or vid == player_vid:
+			continue
+		count += 1
+		for name in ('_offh_ai_order_cache', '_offh_ai_driver_cache', '_offh_nav_target_cache'):
+			mock.__dict__.pop(name, None)
+	try:
+		director = _offh_ai_director(player)
+		if director is not None and old_director is not None and hasattr(old_director, '_battle_start_at'):
+			# keep the battle clock: a rebuilt planner must not replay its opening moves
+			director._battle_start_at = old_director._battle_start_at
+	except Exception as _rst_err:
+		# the AI tick builds the planner itself on its next pass
+		LOG_NOTE('CHAT_CMD restart_ai: planner rebuild deferred to the AI tick: %r' % (_rst_err,))
+	LOG_NOTE('CHAT_CMD restart_ai: planner rebuilt, caches of %d bots dropped' % count)
+	return count
+
+
+def _offh_trainer_bots(player, side):
+	"""Living bot mocks of 'enemies', 'allies' or 'all' - never the player."""
+	player_vid = getattr(player, 'playerVehicleID', -1)
+	player_team = int(getattr(player, '_offhangar_team', getattr(player, 'team', 1)) or 1)
+	bots = []
+	for vid, mock in list((globals().get('G_MOCK_VEHICLES', {}) or {}).items()):
+		if mock is None or vid == player_vid or getattr(mock, '_is_killed', False):
+			continue
+		if not getattr(mock, 'isAlive', False) or (getattr(mock, 'health', 0) or 0) <= 0:
+			continue
+		team = int(getattr(mock, '_bot_team', (getattr(mock, 'publicInfo', None) or {}).get('team', 0)) or 0)
+		if (side == 'enemies' and team == player_team) or (side == 'allies' and team != player_team):
+			continue
+		bots.append((vid, mock))
+	return bots
+
+
+def _offh_run_chat_command(player, cmd, args):
+	"""Run one typed command. Returns the reply text, or None for an unknown
+	command (the line then stays an ordinary chat message)."""
+	import BigWorld
+	ru = _offh_is_ru_client()
+	if cmd == '/restart_ai':
+		count = _offh_restart_bot_ai(player)
+		return (u'ИИ ботов перезапущен (ботов: %d).' if ru else u'Bot AI restarted (%d bots).') % count
+	if cmd == '/help':
+		return (u'/restart_ai | trainer_mode: /heal, /hp N [enemies|allies|all], '
+			u'/kill [enemies|allies|all], /god on|off, /modules on|off')
+	if cmd not in ('/heal', '/hp', '/kill', '/god', '/modules'):
+		return None
+	cfg = _offh_match_cfg()
+	if not bool(cfg.get('trainer_mode', False)):
+		return (u'Режим тренера выключен (trainer_mode в настройках).' if ru
+			else u'Trainer mode is off (trainer_mode in the settings).')
+	if _network_mode_enabled():
+		return u'Только в офлайн-бою.' if ru else u'Offline battles only.'
+	words = [arg.encode('ascii', 'ignore').lower() for arg in args]
+	side = 'enemies'
+	for word in words:
+		if word in ('enemies', 'allies', 'all'):
+			side = word
+	if cmd in ('/god', '/modules'):
+		keys = ('module_test_mode',) if cmd == '/god' else ('module_damage', 'crew_damage')
+		if 'on' in words:
+			state = True
+		elif 'off' in words:
+			state = False
+		else:
+			state = not bool(cfg.get(keys[0], cmd == '/modules'))
+		for key in keys:
+			cfg[key] = state
+		if cmd == '/god':
+			# module_test_mode: bot shells still crit modules but take no hull HP off the player
+			return ((u'Снаряды ботов не снимают HP с вашего танка: %s.' if ru
+				else u'Bot shells take no hull HP off your tank: %s.') % (u'ON' if state else u'OFF'))
+		return ((u'Повреждения модулей и экипажа: %s.' if ru
+			else u'Module and crew damage: %s.') % (u'ON' if state else u'OFF'))
+	if cmd == '/heal':
+		mock = (globals().get('G_MOCK_VEHICLES', {}) or {}).get(getattr(player, 'playerVehicleID', -1))
+		if mock is None or getattr(player, '_is_dead', False) or (getattr(mock, 'health', 0) or 0) <= 0:
+			return u'Танк уничтожен.' if ru else u'The tank is destroyed.'
+		mock.health = int(getattr(mock, 'maxHealth', mock.health) or mock.health)
+		try:
+			if getattr(player, 'vehicle', None):
+				player.vehicle.health = mock.health
+			from gui import WindowsManager as _hl_wm
+			_hl_bw = getattr(_hl_wm.g_windowsManager, 'battleWindow', None)
+			if _hl_bw is not None and hasattr(_hl_bw, 'damagePanel'):
+				_hl_bw.damagePanel.updateHealth(int(mock.health))
+			_offh_extinguish(mock, True, 'trainer')
+		except Exception:
+			pass
+		# shortcut: HP and fire only, modules and crew stay as they are; extend when the
+		# device model gets a public repair-all entry point.
+		return (u'Прочность восстановлена, пожар потушен.' if ru else u'Hit points restored, fire put out.')
+	bots = _offh_trainer_bots(player, side)
+	if cmd == '/hp':
+		value = None
+		for word in words:
+			if word.isdigit():
+				value = int(word)
+				break
+		if value is None:
+			return u'/hp N [enemies|allies|all]'
+		vmm = None
+		try:
+			from gui import WindowsManager as _hp_wm
+			vmm = getattr(getattr(_hp_wm.g_windowsManager, 'battleWindow', None), 'vMarkersManager', None)
+		except Exception:
+			vmm = None
+		for vid, mock in bots:
+			mock.health = max(1, min(int(getattr(mock, 'maxHealth', value) or value), value))
+			try:
+				if hasattr(player.arena, 'onVehicleStatisticsUpdate'):
+					player.arena.onVehicleStatisticsUpdate(vid)
+				if vmm is not None:
+					_offh_vmm_update_health(vmm, mock, _offh_marker_hp(mock), -1, 0)
+			except Exception:
+				pass
+		return (u'HP = %d у ботов: %d.' if ru else u'HP set to %d on %d bots.') % (value, len(bots))
+	# /kill - one death per 0.3 s, so the wreck swaps do not all land in one frame
+	for index, (vid, mock) in enumerate(bots):
+		def _kill_one(_vid=vid, _mock=mock):
+			if getattr(_mock, '_is_killed', False) or (getattr(_mock, 'health', 0) or 0) <= 0:
+				return
+			# same sequence as the out-of-bounds kill: no attacker, so no frag is credited
+			_mock._is_killed = True
+			_mock.health = 0
+			try:
+				BigWorld.player().arena.onVehicleKilled(_vid, -1, 2)
+			except Exception:
+				pass
+		_offh_battle_callback(0.3 * index, _kill_one)
+	return (u'Уничтожается ботов: %d.' if ru else u'Destroying %d bots.') % len(bots)
+
+
+def _offh_chat_command(bc):
+	"""A typed chat line starting with '/' or '!' is a mod command, not chat.
+	Returns the reply (unicode) when the line was a command, else None."""
+	try:
+		import BigWorld
+		from gui.mods.offhangar import match_options as _mo_cc
+		text = bc.get('data') or ''
+		if not isinstance(text, basestring):
+			return None
+		if not isinstance(text, unicode):
+			text = unicode(text, 'utf-8', 'replace')
+		text = text.strip()
+		if text.startswith(u'!'):
+			text = u'/' + text[1:]
+		parsed = _mo_cc.parse_chat_command(text)
+		if parsed is None:
+			return None
+		player = BigWorld.player()
+		arena = getattr(player, 'arena', None)
+		if arena is None:
+			return None
+		pinfo = _offh_chat_veh(arena, getattr(player, 'playerVehicleID', None))
+		if bc.get('originatorNickName') not in (pinfo.get('name'), getattr(player, 'name', None)):
+			return None
+		reply = _offh_run_chat_command(player, parsed[0], parsed[1])
+		if reply is not None:
+			LOG_NOTE('CHAT_CMD %s -> %s' % (str(parsed[0]), reply.encode('utf-8')))
+		return reply
+	except Exception as _cc_err:
+		LOG_NOTE('CHAT_CMD error: %r' % (_cc_err,))
+		return None
+
+
 def _offh_bot_chatter_player_text(bc):
 	"""The player typed something in team chat -> 1 ally answers (70%)."""
 	try:
@@ -3294,7 +3533,7 @@ def _offh_ai_cache_deadline(now, entity_id, interval, salt=0, stagger=False):
 	deadline = float(now) + interval
 	if not stagger:
 		return deadline
-	# LAN battles contain at most 29 bots. A prime multiplier distributes adjacent
+	# Offline battles contain at most 29 bots. A prime multiplier distributes adjacent
 	# entity ids over all slots instead of making the whole line-up expire together.
 	# Only the initial cache receives this phase; adding it after every update would
 	# lower each bot's decision frequency.
@@ -3362,17 +3601,17 @@ def _offh_ai_frame_budget_plan(entity_ids, frame_dt=(1.0 / 30.0)):
 	_dt_ratio = max(0.5, min(3.0, float(frame_dt or 0.0166667) / 0.0166667))
 	# Responsive quota scaled by hardware governor tier so all 29 bots refresh orders, nav, and steering without frame spikes!
 	if _early_rollout or int(state['frame']) < 48:
-		_drv_q = 5
-		_ord_q = 4
-		_nav_q = 3
-	elif _hw_tier_fb >= 1 or int(_OFFH_HW_GOV.get('map_load', 1) or 1) >= 2:
 		_drv_q = 4
 		_ord_q = 3
 		_nav_q = 2
+	elif _hw_tier_fb >= 1 or int(_OFFH_HW_GOV.get('map_load', 1) or 1) >= 2:
+		_drv_q = 3
+		_ord_q = 2
+		_nav_q = 2
 	else:
-		_drv_q = 4
-		_ord_q = 3
-		_nav_q = 3
+		_drv_q = 3
+		_ord_q = 2
+		_nav_q = 2
 	if not count:
 		_drv_set = set()
 		_ord_set = set()
@@ -3521,8 +3760,8 @@ def _offh_arena_period(player):
 	player's own engine/track sounds are stopped while period != 3 (see the
 	"Check prebattle period: mute engine/track sounds during countdown" block),
 	`_sync_bot_motion_sounds` has the same gate for every bot, and bot shooting is
-	blocked (`BOT_SHOOT_GATE blocked: arena.period=%s (needs 3)`). In LAN mode the
-	client JOINS the server's countdown at whatever remains ("LAN server countdown
+	blocked (`BOT_SHOOT_GATE blocked: arena.period=%s (needs 3)`). In offline mode the
+	client JOINS the server's countdown at whatever remains ("offline server countdown
 	joined with 26.8 second(s) remaining"), and the 04.10 log proved period was
 	still 2 at some point during a battle. Whether that is a short window at the
 	start or the period is stuck for the whole battle decides between two completely
@@ -3581,6 +3820,7 @@ def _offh_perf_frame_end(started, frame_dt, player):
 	           'contact_build', 'contact_targets', 'contact_foliage', 'contact_cover',
 	           'contact_payload', 'contact_diagnostics', 'contact_publish',
 	           'artillery_arc', 'artillery_rays',
+	           'subengine',
 	           'nav_tick', 'ai_order', 'order_refresh',
 		           'order_deferred', 'nav_server', 'nav_target', 'nav_refresh', 'nav_deferred',
 	           'bot_loop',
@@ -4417,6 +4657,9 @@ def _offh_module_test_mode():
 	without the run ending after four shells. Nothing about the crit model
 	itself is altered; only the consequences that would end the test.'''
 	try:
+		from gui.mods.offhangar import career as _career_tm
+		if _career_tm.is_active():
+			return False  # a career is played for real: the player takes hull damage
 		from gui.mods.offhangar._constants import CONFIG_OPTIONS as _TCFG
 		return bool(_TCFG.get('module_test_mode', False))
 	except Exception:
@@ -5621,7 +5864,7 @@ def _offh_water_speed_factor(depth):
 
 
 def _offh_ai_probe_reject(vehicle, reason):
-	'''Remember a short-lived probe reason for aggregate LAN diagnostics.'''
+	'''Remember a short-lived probe reason for aggregate offline diagnostics.'''
 	try:
 		import BigWorld
 		vehicle._offh_ai_probe_reject = str(reason)
@@ -8748,7 +8991,7 @@ def _offh_record_spot_assist(player, target_mock, damage, dead=False):
 
 def record_network_combat_stats(player, attacker_is_local, target_is_local,
 		target_mock, damage, shot_result=2, dead=False):
-	"""Record one server-accepted LAN hit exactly once on the local client."""
+	"""Record one server-accepted offline hit exactly once on the local client."""
 	try:
 		from gui.mods.offhangar import battle_feedback
 		stats = _offh_stats_for(player)
@@ -8758,7 +9001,7 @@ def record_network_combat_stats(player, attacker_is_local, target_is_local,
 		elif target_is_local:
 			battle_feedback.record_incoming_hit(stats, damage)
 	except Exception as error:
-		LOG_DEBUG('LAN combat statistics failed: %s' % str(error))
+		LOG_DEBUG('Offline combat statistics failed: %s' % str(error))
 
 
 def record_network_spot_assist(player, target_mock, damage, dead=False):
@@ -8766,45 +9009,60 @@ def record_network_spot_assist(player, target_mock, damage, dead=False):
 
 
 def _offh_has_sixth_sense(player):
-	cached = getattr(player, '_offhangar_has_sixth_sense', None)
-	if cached is not None:
-		return bool(cached)
-	found = False
+	"""Return True only when the commander actually has the Sixth Sense perk trained and is alive."""
+	try:
+		mocks = globals().get('G_MOCK_VEHICLES', {}) or {}
+		p_mock = mocks.get(int(getattr(player, 'playerVehicleID', -1)))
+		if p_mock is not None:
+			dead_crew = getattr(p_mock, '_dead_crew', None) or set()
+			if 'commander' in dead_crew:
+				return False
+	except Exception:
+		pass
+	if bool(getattr(player, '_offhangar_has_sixth_sense', False)):
+		return True
 	try:
 		from CurrentVehicle import g_currentVehicle
 		item = getattr(g_currentVehicle, 'item', None)
-		for entry in (getattr(item, 'crew', ()) or ()):
-			tankman = entry[1] if isinstance(entry, tuple) and len(entry) == 2 else entry
-			if tankman is None:
+		for slot in getattr(item, 'crew', None) or ():
+			tman = slot[1] if isinstance(slot, tuple) and len(slot) > 1 else slot
+			if tman is None:
 				continue
-			skills = getattr(tankman, 'skills', None)
-			if skills is None:
-				skills = getattr(getattr(tankman, 'descriptor', None), 'skills', ())
-			for skill in (skills or ()):
-				name = str(getattr(skill, 'name', skill)).lower()
-				if 'sixthsense' in name:
-					found = True
-					break
-			if found:
-				break
+			for skill in getattr(tman, 'skills', None) or ():
+				name = getattr(skill, 'name', '') or str(skill)
+				if 'sixthsense' in str(name).lower():
+					return True
+			descr = getattr(tman, 'descriptor', None)
+			for skill in getattr(descr, 'skills', None) or ():
+				if 'sixthsense' in str(skill).lower():
+					return True
 	except Exception:
-		found = False
-	player._offhangar_has_sixth_sense = bool(found)
-	return bool(found)
+		pass
+	return False
 
 
 def _offh_update_sixth_sense(player, visible_to_enemy, now):
-	"""Schedule the native indicator on a new enemy observation."""
+	"""Schedule the native indicator and audio alert on every new enemy observation."""
 	try:
 		import BigWorld
 		now = float(now)
-		was_observed = now < float(
-			getattr(player, '_offhangar_observed_until', 0.0) or 0.0)
+		last_seen = float(getattr(player, '_offhangar_last_seen_at', -99.0) or -99.0)
 		if not visible_to_enemy:
+			# Once direct enemy LOS has been broken for >= 1.8s, re-arm Sixth Sense
+			# so the next peek / re-spot reliably lights the bulb again!
+			if (now - last_seen) >= 1.8:
+				player._offhangar_sixth_armed = True
+				player._offhangar_observed_until = 0.0
 			return
+		# If last_seen was > 1.8s ago (e.g., spotted again before an unspotted tick ran), also re-arm
+		if (now - last_seen) >= 1.8:
+			player._offhangar_sixth_armed = True
+		player._offhangar_last_seen_at = now
 		player._offhangar_observed_until = now + 5.0
-		if was_observed or not _offh_has_sixth_sense(player):
+		armed = getattr(player, '_offhangar_sixth_armed', True)
+		if not armed or not _offh_has_sixth_sense(player):
 			return
+		player._offhangar_sixth_armed = False
 		delay = 3.0
 		try:
 			from items import tankmen
@@ -8820,9 +9078,15 @@ def _offh_update_sixth_sense(player, visible_to_enemy, now):
 						getattr(getattr(_player, 'arena', None), 'period', 0) != 3 or
 						getattr(_player, '_is_dead', False)):
 					return
+				if not _offh_has_sixth_sense(_player):
+					return
 				from gui import WindowsManager
 				battle = getattr(WindowsManager.g_windowsManager, 'battleWindow', None)
 				if battle is not None and hasattr(battle, 'showSixthSenseIndicator'):
+					try:
+						battle.showSixthSenseIndicator(False)
+					except Exception:
+						pass
 					battle.showSixthSenseIndicator(True)
 			except Exception as error:
 				LOG_DEBUG('Sixth Sense presentation failed: %s' % str(error))
@@ -9513,16 +9777,7 @@ def _offh_hangar_wait_cfg():
 
 
 def _offh_install_premium_expiry_guard():
-	"""Make account_helpers.getPremiumExpiryDelta tolerate the offline None.
-
-	Offline there is no server, so `premiumExpiryTime` comes back as None and
-	`datetime.utcfromtimestamp(None)` raises TypeError inside the lobby's own async
-	chain - which is exactly where a raise can leave a Waiting overlay (and therefore
-	BigWorld.Screener) switched off. Returns a zero timedelta, the honest answer for
-	"no premium". Idempotent, and only installed when the flag is on.
-	"""
-	if not _offh_hangar_wait_cfg():
-		return
+	"""Make account_helpers.getPremiumExpiryDelta tolerate offline None or 0 unconditionally."""
 	if globals().get('g_offh_prem_guard_done', False):
 		return
 	globals()['g_offh_prem_guard_done'] = True
@@ -10162,6 +10417,9 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 		enemy_frags = 0 if p_health > 0 else 1
 		allied_dmg_sum = 0
 		enemy_dmg_sum = 0
+		# hit points the bots of each side still have, for a career's projected ending
+		allied_hp_left = 0
+		enemy_hp_left = 0
 
 		for vid, vinfo in (getattr(player.arena, 'vehicles', {}) or {}).items():
 			if int(vid) == v_id:
@@ -10189,16 +10447,18 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 			if bot_team == p_team:
 				if not is_killed:
 					allied_alive += 1
+					allied_hp_left += bot_hp
 				else:
 					enemy_frags += 1
 			else:
 				if not is_killed:
 					enemy_alive += 1
+					enemy_hp_left += bot_hp
 				else:
 					allied_frags += 1
 
 			_b_pbid_res = int(vinfo.get('prebattleID', 0) or 0)
-			players_dict[bot_dbid] = {'name': bot_name, 'clanDBID': 0, 'clanAbbrev': '', 'prebattleID': _b_pbid_res, 'team': bot_team, 'igrType': 0}
+			players_dict[bot_dbid] = {'name': bot_name, 'clanDBID': 0, 'clanAbbrev': _offh_bot_clan_tag(bot_name), 'prebattleID': _b_pbid_res, 'team': bot_team, 'igrType': 0}
 
 			_dmg_from_player = int(getattr(bm, 'damage_from_player', 0) or 0) if bm is not None else 0
 			_hits_from_player = int(getattr(bm, 'hits_from_player', 0) or 0) if bm is not None else 0
@@ -10267,13 +10527,43 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 
 		allied_dmg_sum += total_dmg_dealt
 
+		# Set when a career player walked out: seconds his tank stays 'in battle'. Results,
+		# earnings and the used supplies are then held back until that time is over.
+		_career_walkout_secs = None
+		_career_pending = None
+		_career_notify = None
 		# Determine winnerTeam and finishReason accurately (including on early K press!)
 		_fw = forced_winner if forced_winner is not None else globals().pop('G_OFFH_FORCED_WINNER', None)
 		if _fw is not None:
 			winner_team = int(_fw)
 			fin_reason = int(finish_reason or (1 if winner_team != 0 else 3))
 		else:
-			if enemy_alive == 0 and allied_alive > 0:
+			# No decided winner = the player walked out. A career does not freeze the
+			# score at that moment (that made leaving after one's own death a loss most
+			# of the time, and leaving while one kill ahead a win): the rest of the
+			# battle is projected from what both sides still have on the field.
+			_career_proj = None
+			if enemy_alive > 0:
+				try:
+					from gui.mods.offhangar import career as _career_exit
+					if _career_exit.is_active():
+						_career_proj = _career_exit.project_winner(allied_hp_left, enemy_hp_left, random.random())
+						# the tank stays 'in battle' for a random 1 to 7 minutes
+						_career_walkout_secs = _career_exit.walkout_lock_seconds(battle_duration, random.random())
+						LOG_NOTE('CAREER projected end: allies_hp=%d enemies_hp=%d -> %s, tank back in %ds' % (
+							allied_hp_left, enemy_hp_left, 'win' if _career_proj else 'loss', _career_walkout_secs))
+				except Exception:
+					_career_proj = None
+			if _career_proj is not None:
+				winner_team = p_team if _career_proj else 3 - p_team
+				fin_reason = 1
+				if not _career_proj:
+					p_health = 0  # an abandoned tank goes down with its team
+					if not _p_killer_id:
+						# the results window tells 'destroyed' from the killer
+						_p_killer_id = [_vid_k for _vid_k, _vd_k in vehicles_dict.items()
+							if _vd_k['team'] != p_team and _vd_k['health'] > 0][0]
+			elif enemy_alive == 0 and allied_alive > 0:
 				winner_team = p_team
 				fin_reason = 1
 			elif allied_alive == 0 and enemy_alive > 0:
@@ -10347,6 +10637,34 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 				vehicles_dict[k_id]['kills'] = int(vehicles_dict[k_id].get('kills', 0) or 0) + 1
 		vehicles_dict[v_id]['kills'] = total_frags
 
+		# Player-side economy factors (economy_xp_factor / economy_credits_factor, plus a
+		# won preset's reward_factor). Bots keep the plain formula, like the 1.5 below.
+		_eco_xp_f, _eco_cr_f = 1.0, 1.0
+		try:
+			from gui.mods.offhangar import match_options as _mo_eco
+			_eco_xp_f, _eco_cr_f = _mo_eco.economy_factors(
+				_offh_match_cfg(), _offh_match_preset(),
+				winner_team != 0 and winner_team == p_team)
+			if (_eco_xp_f, _eco_cr_f) != (1.0, 1.0):
+				LOG_NOTE('ECONOMY_FACTORS xp=%.2f credits=%.2f' % (_eco_xp_f, _eco_cr_f))
+		except Exception:
+			_eco_xp_f, _eco_cr_f = 1.0, 1.0
+
+		# The player's results carry the premium account bonus; a career only has it
+		# while a premium account bought with its gold is running.
+		_prem_f = 1.50
+		# A career also scales the player's whole battle economy - earnings and costs
+		# alike, so the proportions on the results screen stay what they were.
+		_career_f = 1.0
+		try:
+			from gui.mods.offhangar import career as _career_res
+			if _career_res.is_active():
+				from gui.mods.offhangar.state import get_account_premium_state as _career_prem
+				_prem_f = 1.50 if _career_prem()['isPremium'] else 1.0
+				_career_f = float(_career_res.ECONOMY_FACTOR)
+		except Exception:
+			pass
+
 		# Compute authentic WoT 0.8.2 XP, Credits & Battle Hero Achievements for every vehicle in the battle!
 		for vid_k, vdata in vehicles_dict.items():
 			_vt_lvl = int(vdata.pop('_tier', 8) or 8)
@@ -10371,15 +10689,16 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 				min(110.0, battle_duration * 0.30))
 			if _v_win:
 				_raw_xp *= 1.50
-			_final_xp = max(25, int(round(_raw_xp * (1.50 if vid_k == v_id else 1.0))))
+			_scale = _career_f if vid_k == v_id else 1.0
+			_final_xp = max(int(25 * _scale), int(round(_raw_xp * _scale * (_prem_f * _eco_xp_f if vid_k == v_id else 1.0))))
 			_free_xp = max(1, int(round(_final_xp * 0.05)))
 			_raw_cred = (
 				(2200.0 + _vt_lvl * 1250.0) * (1.50 if _v_win else 1.0) +
 				_v_dmg * (12.5 + _vt_lvl * 1.35) +
 				_v_ass * 6.0 + _v_spt * 500.0 + _v_kls * 1400.0 +
 				(_v_cap + _v_dcp) * 160.0)
-			_final_cred = max(1500, int(round(_raw_cred * (1.50 if vid_k == v_id else 1.0))))
-			_rep_cost = max(0, int(round(max(0, _vm_hp - int(vdata.get('health', 0) or 0)) * (1.8 + _vt_lvl * 1.45))))
+			_final_cred = max(int(1500 * _scale), int(round(_raw_cred * _scale * (_prem_f * _eco_cr_f if vid_k == v_id else 1.0))))
+			_rep_cost = max(0, int(round(max(0, _vm_hp - int(vdata.get('health', 0) or 0)) * (1.8 + _vt_lvl * 1.45) * _scale)))
 			vdata['xp'] = _final_xp
 			vdata['freeXP'] = _free_xp
 			vdata['credits'] = _final_cred
@@ -10458,13 +10777,47 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 			_vd_a['achievements'] = _ach_list
 
 		p_vdata = vehicles_dict[v_id]
-		_p_mark_of_mastery = 4 if p_vdata['xp'] >= 1200 else (3 if p_vdata['xp'] >= 900 else (2 if p_vdata['xp'] >= 650 else (1 if p_vdata['xp'] >= 450 else 0)))
+		_p_mark_xp = p_vdata['xp'] / _career_f  # the badge is judged on the unscaled XP
+		_p_mark_of_mastery = 4 if _p_mark_xp >= 1200 else (3 if _p_mark_xp >= 900 else (2 if _p_mark_xp >= 650 else (1 if _p_mark_xp >= 450 else 0)))
 		_p_popups = []
 		for _aid_pop in p_vdata.get('achievements', []):
 			_p_popups.append((int(_aid_pop), 1))
 		if _p_mark_of_mastery > 0:
 			_p_popups.append((79, int(_p_mark_of_mastery)))
-		_ammo_cost_credits = int(max(0, p_shots) * (180 + p_tier * 95))
+		_ammo_cost_credits = int(max(0, p_shots) * (180 + p_tier * 95) * _career_f)
+		_equip_cost_credits = 0
+		_career_supplies_paid = False
+		try:
+			# A career does not charge a flat rate per shot: the shells fired and the
+			# consumables used are gone from the tank, and only what its automatic
+			# resupply buys back is paid (at shop prices, straight away).
+			from gui.mods.offhangar import career as _career_sup
+			if _career_sup.is_active():
+				_gs_sup = globals().get('g_offh_gun_state') or {}
+				_ammo_left = []
+				while ('ammo_%d' % len(_ammo_left)) in _gs_sup:
+					_ammo_left.append(_gs_sup['ammo_%d' % len(_ammo_left)])
+				_used_slots = [int(_c.get('slot', 0)) - 3 for _c in _gs_sup.get('consumables', []) if _c.get('used')]
+				_career_supplies_paid = True
+				_ammo_cost_credits = 0
+				if _career_walkout_secs is not None:
+					# walked out: booked by career.release_due when the battle would be over
+					_career_pending = {
+						'xp': int(p_vdata['xp']), 'free_xp': int(p_vdata['freeXP']),
+						'credits': int(p_vdata['credits']), 'repair': int(p_vdata['repair']),
+						'ammo_left': _ammo_left, 'used_slots': _used_slots}
+				else:
+					# earnings first, so this battle's income can pay for the resupply
+					_career_sup.award_battle(
+						mock_arena_id, p_cd, p_vdata['xp'], p_vdata['freeXP'],
+						p_vdata['credits'], p_vdata['repair'], 0)
+					from gui.mods.offhangar import command_handlers as _career_ch
+					_ammo_cost_credits, _equip_cost_credits = _career_ch.career_settle_battle(p_cd, _ammo_left, _used_slots)[:2]
+					_career_ch.career_train_crew(p_cd, p_vdata['xp'])
+				LOG_NOTE('CAREER supplies: ammo_left=%s used_slots=%s held_back=%s -> ammo=%d equipment=%d credits' % (
+					_ammo_left, _used_slots, _career_pending is not None, _ammo_cost_credits, _equip_cost_credits))
+		except Exception as _sup_e:
+			LOG_NOTE('CAREER supplies err: %s' % (_sup_e,))
 		personal_dict = dict(p_vdata)
 		personal_dict.update({
 			'details': personal_details,
@@ -10474,8 +10827,8 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 			'eventCredits': 0, 'eventGold': 0, 'eventXP': 0, 'eventFreeXP': 0, 'eventTMenXP': 0,
 			'autoRepairCost': int(p_vdata['repair']),
 			'autoLoadCost': (_ammo_cost_credits, 0),
-			'autoEquipCost': (0, 0),
-			'isPremium': True,
+			'autoEquipCost': (_equip_cost_credits, 0),
+			'isPremium': _prem_f > 1.0,
 			'premiumXPFactor10': 15, 'premiumCreditsFactor10': 15,
 			'dailyXPFactor10': 10, 'aogasFactor10': 10,
 			'markOfMastery': _p_mark_of_mastery,
@@ -10538,6 +10891,16 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 		except Exception as _rec_e:
 			LOG_NOTE('BATTLE_RESULTS persistent stats record err: %s' % (_rec_e,))
 		try:
+			# career: book exactly what this results screen shows (no-op on the default server)
+			from gui.mods.offhangar import career as _career_award
+			# normally booked further up, together with the supplies; this is the fallback
+			if not _career_supplies_paid:
+				_career_award.award_battle(
+					mock_arena_id, p_cd, p_vdata['xp'], p_vdata['freeXP'],
+					p_vdata['credits'], p_vdata['repair'], _ammo_cost_credits)
+		except Exception as _career_e:
+			LOG_NOTE('CAREER award err: %s' % (_career_e,))
+		try:
 			_is_p_win = (winner_team == p_team and winner_team != 0)
 			_is_p_draw = (winner_team == 0)
 			_br_fmt_data = {
@@ -10598,13 +10961,45 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 					LOG_NOTE('BATTLE_RESULTS native notification pushed arena=%s sc=%s' % (_data_dict.get('arenaUniqueID'), _pushed_sc))
 				except Exception as _n_err:
 					LOG_NOTE('BATTLE_RESULTS native formatter err: %s' % (_n_err,))
-			BigWorld.callback(2.60, _push_native_battle_results_notification)
+			if _career_walkout_secs is None:
+				BigWorld.callback(2.60, _push_native_battle_results_notification)
+			else:
+				_career_notify = _push_native_battle_results_notification
 		except Exception as _sm_e:
 			LOG_NOTE('BATTLE_RESULTS SystemMessages push err: %s' % (_sm_e,))
 		LOG_NOTE('BATTLE_RESULTS built arena=%s winner=%d player_team=%d dur=%ds dmg=%d kills=%d credits=%d xp=%d alive=%d/%d medals=%s' % (
 			mock_arena_id, winner_team, p_team, battle_duration, total_dmg_dealt, total_frags,
 			p_vdata['credits'], p_vdata['xp'], allied_alive, enemy_alive, p_vdata.get('achievements', [])))
-		if _offh_results_window_cfg():
+		_career_held = False
+		if _career_walkout_secs is not None:
+			# The player walked out of a career battle: his tank stays 'in battle', and
+			# the results come when that time is over (career.release_due calls this).
+			def _career_show(costs, _aid=mock_arena_id, _notify=_career_notify):
+				try:
+					# the supplies were paid only now: put them on the results first
+					_pers = ((globals().get('g_offh_results_store') or {}).get(_aid) or {}).get('personal')
+					if _pers is not None:
+						_pers['autoLoadCost'] = (int(costs[0]), 0)
+						_pers['autoEquipCost'] = (int(costs[1]), 0)
+				except Exception:
+					pass
+				if _notify is not None:
+					BigWorld.callback(0.40, _notify)
+				if _offh_results_window_cfg():
+					_offh_open_battle_results_when_hangar_ready(_aid, 0)
+			try:
+				from gui.mods.offhangar import career as _career_lock
+				_career_lock.lock_vehicle(p_cd, _career_walkout_secs, _career_pending, _career_show)
+				_career_held = True
+			except Exception as _lock_e:
+				# no lock, so nothing may be held back either: book and show at once
+				LOG_NOTE('CAREER lock err: %s' % (_lock_e,))
+				if _career_pending is not None:
+					_career_lock.book_battle(p_cd, _career_pending['xp'], _career_pending['free_xp'],
+						_career_pending['credits'], _career_pending['repair'])
+				if _career_notify is not None:
+					BigWorld.callback(2.60, _career_notify)
+		if not _career_held and _offh_results_window_cfg():
 			BigWorld.callback(2.20, lambda: _offh_open_battle_results_when_hangar_ready(mock_arena_id, 0))
 		return mock_arena_id
 	except Exception as _br_err:
@@ -11176,7 +11571,7 @@ def _offh_install_itemreq_trace(limit=80):
 			if _st.get('n', 0) >= _st.get('limit', 0):
 				return
 			_st['n'] = _st.get('n', 0) + 1
-			LOG_NOTE('ITEMREQ n=%s %s' % (_st['n'], text))
+			LOG_DEBUG('ITEMREQ n=%s %s' % (_st['n'], text))
 		except Exception:
 			pass
 
@@ -11371,7 +11766,7 @@ def _offh_install_ui_call_trace(limit=250):
 					_a = args if isinstance(args, list) else ([] if args is None else [args])
 					_holder = getattr(self, 'uiHolder', None)
 					_shapes = ' '.join([_shape(_x) for _x in _a[:5]])
-					LOG_NOTE('UICALL n=%s %s.%s argc=%s holder=%s args=%s' % (
+					LOG_DEBUG('UICALL n=%s %s.%s argc=%s holder=%s args=%s' % (
 						_st['n'], self.__class__.__name__, methodName, len(_a),
 						_holder is not None, _shapes))
 					if _st['n'] == _st.get('limit', 0):
@@ -11585,7 +11980,8 @@ _OFFH_HANGAR_STATS_STUBS = (
 	('getCredits', 0),
 	('getGold', 0),
 	('getFreeExperience', 0),       # commonpage.py:783: setFreeXP(freeXP)
-	('getPremiumExpiryTime', 0),    # commonpage.py:769-771: only fetched when isPremium; setAccountsAttrs(..., premiumExpiryTime=)
+	('getPremiumExpiryTime', 2000000000), # commonpage.py:769-771: must be > 0 when isPremium is True!
+	('getPremiumCost', {1: 250, 3: 650, 7: 1250, 30: 2500, 180: 13500, 360: 24000}),
 	('hasFinPassword', False),      # commonpage.py:379-381: money-transfer dialog arg
 	('getDenunciations', 0),        # commonpage.py:773: setDenunciationsCount(denunciations)
 	# --- batch 3: the header chain, which the UICALL trace proved never ran ------
@@ -11617,10 +12013,12 @@ _OFFH_HANGAR_STATS_STUBS = (
 # Which real offline value each stub should answer with: (getter, section of
 # getOfflineStats(), key).  Sections are 'account' and 'stats' (data.py:228-272).
 _OFFH_HANGAR_STUB_SOURCES = (
+	('getAccountAttrs', 'account', 'attrs'),
 	('getCredits', 'stats', 'credits'),
 	('getGold', 'stats', 'gold'),
 	('getFreeExperience', 'account', 'freeXP'),
 	('getSlotsCount', 'account', 'slots'),
+	('getPremiumExpiryTime', 'account', 'premiumExpiryTime'),
 	('getEliteVehicles', 'stats', 'eliteVehicles'),
 	('getVehicleTypeExperiences', 'stats', 'vehTypeXP'),
 	('getMultipliedXPVehicles', 'stats', 'multipliedXPVehs'),
@@ -11716,12 +12114,35 @@ def _offh_install_hangar_data_guards():
 			pass
 		return False
 
-	def _make(value):
+	_DYN_PREM_MAP = {
+		'getAccountAttrs': 'attrs',
+		'getPremiumExpiryTime': 'premiumExpiryTime',
+		'getGold': 'gold',
+		'getCredits': 'credits',
+		'getFreeExperience': 'freeXP',
+		'getSlotsCount': 'slots',
+	}
+	def _make(value, getter_name=None):
 		def _deliver(callback):
 			if callback is None:
 				return None
+			_val_now = value
+			if getter_name in _DYN_PREM_MAP:
+				try:
+					from gui.mods.offhangar.state import get_account_premium_state
+					_pst = get_account_premium_state()
+					_k_p = _DYN_PREM_MAP[getter_name]
+					if _k_p in _pst:
+						_val_now = _pst[_k_p]
+				except Exception:
+					pass
 			try:
-				callback(value)
+				from gui.mods.offhangar import career as _career_stub
+				_val_now = _career_stub.hangar_value(getter_name, _val_now)
+			except Exception:
+				pass
+			try:
+				callback(_val_now)
 			except Exception:
 				pass
 			return None
@@ -11771,7 +12192,7 @@ def _offh_install_hangar_data_guards():
 			elif getattr(_cur, '_offh_hangar_data', False):
 				done.append('%s=already' % _name)
 			else:
-				setattr(StatsRequester, _name, _make(_value))
+				setattr(StatsRequester, _name, _make(_value, _name))
 				if _lbl is None:
 					done.append('%s=stubbed' % _name)
 				else:
@@ -11922,6 +12343,16 @@ def _offh_hangar_push_data(tag):
 		# re-runs it on every account update, so repeating it is not new behaviour.
 		try:
 			_w.updateAccountInfo()
+			from gui.mods.offhangar.state import get_account_premium_state as _gaps_h
+			_pst_h = _gaps_h()
+			if hasattr(_w, 'setAccountsAttrs'):
+				_w.setAccountsAttrs(int(_pst_h.get('attrs', 65535)), premiumExpiryTime=int(_pst_h.get('premiumExpiryTime', 0)))
+			if hasattr(_w, 'setGold'):
+				_w.setGold(int(_pst_h.get('gold', 1000000)))
+			if hasattr(_w, 'setCredits'):
+				_w.setCredits(int(_pst_h.get('credits', 100000000)))
+			if hasattr(_w, 'setFreeXP'):
+				_w.setFreeXP(int(_pst_h.get('freeXP', 100000000)))
 			_steps.append('accountInfo=called')
 		except Exception as _aie2:
 			_steps.append('accountInfo=err:%s' % str(_aie2)[:40])
@@ -12434,6 +12865,14 @@ def _offh_hangar_iface_check(tag, attempt=0):
 			LOG_DEBUG('HANGAR_IFACE %s currentInterface=hangar (nothing to do)' % tag)
 			return
 		LOG_DEBUG('HANGAR_IFACE %s currentInterface=%s attempt=%d' % (tag, _ci, attempt))
+		if _ci and _ci != 'login':
+			# the player has already gone on (battle queue, research, shop ...): the lobby
+			# works, and forcing the garage in would cut off the page on screen
+			return
+		if _ci == 'login':
+			from ConnectionManager import connectionManager
+			if getattr(connectionManager, 'offh_logged_out', False):
+				return  # logged out again before this timer fired: the login page is right
 		if not _offh_hangar_iface_cfg():
 			return
 		if _w is None or attempt >= 3:
@@ -12580,7 +13019,7 @@ def _offh_ai_direction_clear(vehicle, absolute_yaw, now=None, space_id=None):
 		def _cached_result(value):
 			value = bool(value)
 			_cache[_cache_key] = (
-				_now + (0.30 if value else 0.15), value)
+				_now + (0.42 if value else 0.20), value)
 			if len(_cache) > 24:
 				for _old_key, _old_value in list(_cache.items()):
 					if _now >= float(_old_value[0]):
@@ -12620,13 +13059,7 @@ def _offh_ai_direction_clear(vehicle, absolute_yaw, now=None, space_id=None):
 				if not _nav_2d.grid.is_2d_corridor_allowed(start_position, baked_end, corridor_half_width):
 					_offh_perf_count('direction_baked')
 					return _cached_result(_offh_ai_probe_reject(vehicle, 'obstacle'))
-			from gui.mods.offhangar.ai import bot_subengine as _bsub_dc
-			_obb_end = (
-				start_position[0] + sine * min(lookahead, 8.2), previous_y,
-				start_position[2] + cosine * min(lookahead, 8.2))
-			if not _bsub_dc.check_3d_drive_corridor(start_position, _obb_end, hull_pad=max(0.85, corridor_half_width * 0.72)):
-				_offh_perf_count('direction_baked')
-				return _cached_result(_offh_ai_probe_reject(vehicle, 'obstacle'))
+
 		except Exception:
 			pass
 		_baked_drive_clear = _offh_ai_baked_open_corridor(
@@ -12647,6 +13080,9 @@ def _offh_ai_direction_clear(vehicle, absolute_yaw, now=None, space_id=None):
 				start_position[2] + math.cos(motion_yaw) * motion_distance)
 			_baked_motion_clear = _offh_ai_baked_open_corridor(
 				start_position, baked_motion_end)
+		if _baked_drive_clear and _baked_motion_clear:
+			_offh_perf_count('direction_baked')
+			return _cached_result(True)
 		# v6.7 Real 3D C++ Eyes: NEVER return True blindly from the 4m heightgrid without verifying
 		# actual 3D obstacle & slope clearance in C++ (ClientSpace::collide 0x0092D4B0)!
 		_mt_eyes_pool = globals().get('_OFFH_MT_COORD')
@@ -15168,7 +15604,7 @@ def _offh_ai_direct_fire_solution(vehicle, target_position,
 		# Solve world-space flat trajectory first; hull-local limits are enforced after world_to_hull_aim!
 		solution = bot_ai_driver.ballistic_intercept(
 			start, target, target_velocity, speed, gravity,
-			-0.85, 0.65, False, 4.0)
+			-1.20, 0.95, False, 4.0)
 		if solution is None:
 			# Report the geometrically required elevation next to the limits the
 			# solver was given: `need` outside [minimum, maximum] means the target
@@ -15655,18 +16091,17 @@ def _offh_ai_sample_cover(director, bot_id, vehicle, target_position,
 
 
 def _offh_ai_apply_local_cover(bot_id, position, order, now, reload_time=4.0, shoot_timer=999.0):
-	"""Apply the same cover/peek cycle when LAN mode is disabled."""
-	return order
+	"""Apply the same cover/peek cycle when offline mode is disabled."""
 	if order is None:
 		return order
 	_prof_lc = order.get('profile') or {}
-	if _prof_lc.get('class_tag') in ('lightTank', 'mediumTank'):
+	if _prof_lc.get('class_tag') == 'SPG':
 		return order
 	if order.get('combat_mode') in (
 			'route', 'converge', 'investigate', 'advance_contact',
 			'flank', 'mobile_flank', 'active_scout_run', 'cliff_dive_ram', 'hill_descent_flank',
 			'ram_brawl', 'clinch', 'bait_twitch_out', 'bait_twitch_back', 'punish_peek', 'punish_push',
-			'artillery_reposition', 'reload_cover', 'take_cover', 'cover_peek', 'circle_of_death'):
+			'artillery_reposition', 'circle_of_death'):
 		return order
 	cache = globals().get('g_offh_ai_local_covers', {}).get(int(bot_id))
 	if (cache is None or float(now) > float(cache.get('expires', 0.0)) or
@@ -15933,9 +16368,9 @@ def _offh_ai_refresh_contacts(director, player, mock_vehicles, veh_pos,
 						_mv_pr = _t_pr.get('vehicle')
 						if _mv_pr is not None:
 							_rem_sp = float(getattr(_mv_pr, '_spot_until', 0.0) or 0.0) - now
-							if 0.0 < _rem_sp < 2.2 and (now - float(getattr(_mv_pr, '_last_prio_spot_at', -999.0) or -999.0)) >= 1.5:
+							if -0.75 < _rem_sp < 3.0 and (now - float(getattr(_mv_pr, '_last_prio_spot_at', -999.0) or -999.0)) >= 0.85:
 								_tx_pr, _, _tz_pr = _t_pr['position']
-								if (_tx_pr - _px_pr) ** 2 + (_tz_pr - _pz_pr) ** 2 <= 180.0 * 180.0:
+								if (_tx_pr - _px_pr) ** 2 + (_tz_pr - _pz_pr) ** 2 <= 445.0 * 445.0:
 									_mv_pr._last_prio_spot_at = now
 									_prio_set.add(_t_pr['id'])
 		except Exception:
@@ -15950,7 +16385,7 @@ def _offh_ai_refresh_contacts(director, player, mock_vehicles, veh_pos,
 					_prio_items.append(entries[_pt_id])
 					_sliced_ids.add(_pt_id)
 			if _prio_items:
-				_sliced = (_prio_items[:2] + _sliced)[:max(4, int(targets_per_frame))]
+				_sliced = (_prio_items[:4] + _sliced)[:max(5, int(targets_per_frame) + 2)]
 		targets = _sliced[:6]
 	_perf_contact_targets = _offh_perf_start()
 	for target in targets:
@@ -16087,6 +16522,8 @@ def _offh_ai_refresh_contacts(director, player, mock_vehicles, veh_pos,
 						continue
 					observer_entity_id = int(observer['id'])
 					if observer_entity_id in shootable_by_entity_ids or observer_entity_id in _tested_los_obs:
+						continue
+					if _mt_sec is not None and _mt_sec.has_los_cached(observer_entity_id, int(target['id'])) is False:
 						continue
 					if _sec_checks >= (2 if (_hw_tier_cnt >= 1 or _map_ld_cnt >= 1) else 3):
 						continue
@@ -16459,7 +16896,7 @@ def _offh_ai_refresh_contacts(director, player, mock_vehicles, veh_pos,
 			try:
 				import traceback
 				from gui.mods.offhangar.logging import LOG_ERROR as _OBS_ERROR
-				_OBS_ERROR('LAN bot observation publish failed: %s\n%s' % (
+				_OBS_ERROR('Offline bot observation publish failed: %s\n%s' % (
 					str(error), traceback.format_exc()))
 			except Exception:
 				pass
@@ -17166,65 +17603,38 @@ def _offh_battle_sweep(tag='exit'):
 			pass
 		_stage = 'space'
 		try:
-			from gui.mods.offhangar._constants import CONFIG_OPTIONS as _CFG_RM2
+			from gui.mods.offhangar.core._constants import CONFIG_OPTIONS as _CFG_RM2
 			_reuse_sp = bool(_CFG_RM2.get('reuse_map_space', False))
-			_full_rel = bool(_CFG_RM2.get('full_space_release', False))
+			_full_rel = bool(_CFG_RM2.get('full_space_release', True))
 		except Exception:
 			_reuse_sp = False
-			_full_rel = False
+			_full_rel = True
 		try:
-			if _full_rel:
-				_sid = globals().get('g_offh_battle_space', 0) or globals().get('g_offh_mapped_space', 0) or globals().get('g_offh_persistent_battle_space', 0) or 0
-				if _sid:
-					globals()['g_offh_full_release'] = False
-					_mh = globals().get('g_offh_battle_mapping') or globals().get('g_offh_mapped_handle')
-					if _mh is not None:
-						try:
-							BigWorld.delSpaceGeometryMapping(_sid, _mh)
-							len('')
-						except:
-							pass
+			_sid = globals().get('g_offh_battle_space', 0) or globals().get('g_offh_mapped_space', 0) or globals().get('g_offh_persistent_battle_space', 0) or 0
+			if _sid:
+				globals()['g_offh_full_release'] = False
+				_mh = globals().get('g_offh_battle_mapping') or globals().get('g_offh_mapped_handle')
+				if _mh is not None:
 					try:
-						BigWorld.clearSpace(_sid)
+						BigWorld.delSpaceGeometryMapping(_sid, _mh)
 					except:
 						pass
-					try:
-						if hasattr(BigWorld, 'delStaticSkyBoxes'):
-							BigWorld.delStaticSkyBoxes()
-					except:
-						pass
-					globals()['g_offh_battle_mapping'] = None
-					globals()['g_offh_mapped_handle'] = None
-					globals()['g_offh_mapped_name'] = None
-					globals()['g_offh_mapped_space'] = 0
-					globals()['g_offh_battle_space'] = 0
-					globals()['g_offh_persistent_battle_space'] = 0
-					globals()['g_offh_pending_release'] = _sid
-			elif not _reuse_sp:
-				_sid = globals().get('g_offh_battle_space', 0) or globals().get('g_offh_mapped_space', 0) or globals().get('g_offh_persistent_battle_space', 0) or 0
-				if _sid:
-					globals()['g_offh_persistent_battle_space'] = _sid
-					_mh = globals().get('g_offh_battle_mapping') or globals().get('g_offh_mapped_handle')
-					if _mh is not None:
-						try:
-							BigWorld.delSpaceGeometryMapping(_sid, _mh)
-							len('')
-						except:
-							pass
-					try:
-						BigWorld.clearSpace(_sid)
-					except:
-						pass
-					try:
-						if hasattr(BigWorld, 'delStaticSkyBoxes'):
-							BigWorld.delStaticSkyBoxes()
-					except:
-						pass
-					globals()['g_offh_battle_mapping'] = None
-					globals()['g_offh_mapped_handle'] = None
-					globals()['g_offh_mapped_name'] = None
-					globals()['g_offh_mapped_space'] = 0
-					globals()['g_offh_battle_space'] = 0
+				try:
+					BigWorld.clearSpace(_sid)
+				except:
+					pass
+				try:
+					if hasattr(BigWorld, 'delStaticSkyBoxes'):
+						BigWorld.delStaticSkyBoxes()
+				except:
+					pass
+				globals()['g_offh_battle_mapping'] = None
+				globals()['g_offh_mapped_handle'] = None
+				globals()['g_offh_mapped_name'] = None
+				globals()['g_offh_mapped_space'] = 0
+				globals()['g_offh_battle_space'] = 0
+				globals()['g_offh_persistent_battle_space'] = 0
+				globals()['g_offh_pending_release'] = _sid
 		except Exception:
 			pass
 		_stage = 'release'
@@ -17307,17 +17717,23 @@ def _offh_battle_sweep(tag='exit'):
 				_mfix['skipped_vmk'] = 0
 				_mfix['skipped_vmm'] = 0
 			try:
-				from gui.mods.offhangar import bot_ai as _sw_bai
+				from gui.mods.offhangar.ai import bot_ai as _sw_bai
 				if hasattr(_sw_bai, '_FALLBACK_3D_GRIDS'):
 					_sw_bai._FALLBACK_3D_GRIDS.clear()
 			except Exception:
 				pass
 			try:
-				from gui.mods.offhangar import prebaked_navigation as _sw_pnav
+				from gui.mods.offhangar.ai import prebaked_navigation as _sw_pnav
 				for _pn_c in ('_MESH3D_CACHE', '_GRAPH_MEM_CACHE'):
 					_c_obj = getattr(_sw_pnav, _pn_c, None)
 					if hasattr(_c_obj, 'clear'):
 						_c_obj.clear()
+			except Exception:
+				pass
+			try:
+				from gui.mods.offhangar.ai import bot_subengine as _sw_bsub
+				if hasattr(_sw_bsub, 'clear_caches'):
+					_sw_bsub.clear_caches()
 			except Exception:
 				pass
 			try:
@@ -19705,11 +20121,11 @@ def _offh_apply_space_visibility_mask(space_id, arena_type, gameplay_name):
 		gameplay_id = int(gameplay_id)
 		visibility_mask = int(ArenaTypeModule.getVisibilityMask(gameplay_id))
 		setter(int(space_id), visibility_mask)
-		LOG_NOTE('LAN space visibility gameplay=%s id=%d mask=0x%x' % (
+		LOG_NOTE('Offline space visibility gameplay=%s id=%d mask=0x%x' % (
 			gameplay_name, gameplay_id, visibility_mask))
 		return True
 	except Exception as error:
-		LOG_ERROR('LAN space visibility setup failed: %s' % str(error))
+		LOG_ERROR('Offline space visibility setup failed: %s' % str(error))
 		return False
 
 
@@ -19822,7 +20238,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 			(globals().get('g_offh_battle_gen', 0) or 0) + 1)
 		_offh_my_gen = [globals()['g_offh_battle_gen']]
 		_offh_battle_start_reset()
-		# Freeze the movement contract for this battle. Later config/import or LAN
+		# Freeze the movement contract for this battle. Later config/import or offline
 		# role failures may stop native simulation, but may never enable Python.
 		_offh_native_mode_enabled()
 		_offh_capture_player_battle_attrs(player)
@@ -20014,7 +20430,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 			space_id, getattr(getattr(player, 'arena', None), 'arenaType', None),
 			_vis_gameplay)
 		try:
-			from gui.mods.offhangar.mod_offhangar import _offh_optimize_native_subengines
+			# the main script that is already running, NOT gui.mods.offhangar.mod_offhangar:
+			# importing that second copy runs it, installs every hook a second time and
+			# replaces the server list of the login page
+			from gui.mods.mod_offhangar import _offh_optimize_native_subengines
 			_offh_optimize_native_subengines()
 		except Exception:
 			pass
@@ -20125,7 +20544,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									globals()['g_offline_control_point'] = _cp_v3
 									g_offline_bases[1] = [_cp_v3]
 									g_offline_bases[2] = [_cp_v3]
-									LOG_NOTE('LAN Encounter neutral base at (%.1f, %.1f)' % (_cpx, _cpz))
+									LOG_NOTE('Offline Encounter neutral base at (%.1f, %.1f)' % (_cpx, _cpz))
 						else:
 							# Standard CTF (teams 1 & 2) or Assault (team 1 defense only)
 							for t_id in (1, 2):
@@ -20233,7 +20652,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_base_sources[_base_team]))
 								else:
 									_base_parts.append('t%d=NONE' % _base_team)
-							_BASE_NOTE('LAN bases mode=%s map=%s %s' % (
+							_BASE_NOTE('Offline bases mode=%s map=%s %s' % (
 								_active_gp_mode, map_name, ' '.join(_base_parts)))
 						except Exception:
 							pass
@@ -20305,7 +20724,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						except Exception:
 							g_offline_bounds = None
 
-						# The player can be either absolute arena team in LAN mode.  The
+						# The player can be either absolute arena team in offline mode.  The
 						# old hard-coded team1 candidate placed every team2 client at the
 						# opposite base until a later correction happened to succeed.
 						_player_spawn_team = int(getattr(player, '_offhangar_team', 1) or 1)
@@ -21224,8 +21643,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 			from gui.mods.offhangar import battle_feedback
 			player._offhangar_battle_stats = battle_feedback.new_stats(BigWorld.time())
 			player._offhangar_shots_fired = 0
-			player._offhangar_has_sixth_sense = None
+			player._offhangar_has_sixth_sense = False
 			player._offhangar_observed_until = 0.0
+			player._offhangar_last_seen_at = -99.0
+			player._offhangar_sixth_armed = True
 			player._offhangar_sixth_check_next = 0.0
 			if hasattr(player, 'arena') and player.arena is not None:
 				p_id = getattr(player, 'playerVehicleID', -1)
@@ -21357,10 +21778,90 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 		player.getVehicleAttached = lambda: mock_veh
 		player.getOwnVehicleMatrix = lambda: veh_matrix
 		player.getOwnVehiclePosition = lambda: mock_veh.position
-		player._offhangar_gui_visible = False
+		player._offhangar_gui_visible = True
 		# Vanilla Avatar.handleKey signature is (isDown, key, mods) and is called BY AvatarInputHandler.handleKeyEvent
-		# when ctrl.handleKeyEvent returns False; never call back into aih.handleKeyEvent from here!
+		# when ctrl.handleKeyEvent returns False; handle battle HUD toggle (V) & Minimap resize (+/-) here like stock Avatar.handleKey!
+		def _offh_handle_battle_utility_key(isDown, key):
+			if not isDown or _offh_cursor_shown():
+				return False
+			try:
+				import Keys as _K_u
+				import CommandMapping as _CM_u
+				_cm_u = _CM_u.g_instance
+				from gui import WindowsManager as _WM_u
+				_bw_u = getattr(_WM_u.g_windowsManager, 'battleWindow', None)
+				_mm_u = getattr(_bw_u, 'minimap', None) if _bw_u is not None else None
+				_now_u = float(BigWorld.time())
+				if (_now_u - float(getattr(player, '_offh_last_util_key_t', -1.0) or -1.0)) < 0.04 and getattr(player, '_offh_last_util_key_k', None) == key:
+					return True
+				# 1. Toggle Battle GUI / HUD (V / CMD_TOGGLE_GUI)
+				_is_toggle_gui = (
+					(_cm_u is not None and hasattr(_CM_u, 'CMD_TOGGLE_GUI') and _cm_u.isFired(_CM_u.CMD_TOGGLE_GUI, key)) or
+					key == getattr(_K_u, 'KEY_V', 47)
+				)
+				if _is_toggle_gui:
+					player._offh_last_util_key_t = _now_u
+					player._offh_last_util_key_k = key
+					_new_vis = not bool(getattr(player, '_offhangar_gui_visible', True))
+					player._offhangar_gui_visible = _new_vis
+					if _bw_u is not None:
+						try:
+							_bw_u.call('battle.showAll', [_new_vis])
+						except Exception:
+							pass
+					if hasattr(g_offline_aih, 'setGUIVisible'):
+						try:
+							g_offline_aih.setGUIVisible(_new_vis)
+						except Exception:
+							pass
+					return True
+				# 2. Minimap Size Up / Size Down / Visible (=, +, -, M)
+				_is_mm_up = (
+					(_cm_u is not None and hasattr(_CM_u, 'CMD_MINIMAP_SIZE_UP') and _cm_u.isFired(_CM_u.CMD_MINIMAP_SIZE_UP, key)) or
+					key in (getattr(_K_u, 'KEY_EQUALS', 13), getattr(_K_u, 'KEY_ADD', 78), getattr(_K_u, 'KEY_NUMPADPLUS', 78))
+				)
+				_is_mm_dn = (
+					(_cm_u is not None and hasattr(_CM_u, 'CMD_MINIMAP_SIZE_DOWN') and _cm_u.isFired(_CM_u.CMD_MINIMAP_SIZE_DOWN, key)) or
+					key in (getattr(_K_u, 'KEY_MINUS', 12), getattr(_K_u, 'KEY_NUMPADMINUS', 74), getattr(_K_u, 'KEY_SUBTRACT', 74))
+				)
+				_is_mm_vis = (
+					(_cm_u is not None and hasattr(_CM_u, 'CMD_MINIMAP_VISIBLE') and _cm_u.isFired(_CM_u.CMD_MINIMAP_VISIBLE, key)) or
+					key == getattr(_K_u, 'KEY_M', 50)
+				)
+				if _is_mm_up or _is_mm_dn or _is_mm_vis:
+					player._offh_last_util_key_t = _now_u
+					player._offh_last_util_key_k = key
+					_handled_mm = False
+					if _mm_u is not None and hasattr(_mm_u, 'handleKey'):
+						try:
+							_bound_k = key
+							if _cm_u is not None:
+								if _is_mm_up:
+									_bound_k = _cm_u.get('CMD_MINIMAP_SIZE_UP') or key
+								elif _is_mm_dn:
+									_bound_k = _cm_u.get('CMD_MINIMAP_SIZE_DOWN') or key
+								elif _is_mm_vis:
+									_bound_k = _cm_u.get('CMD_MINIMAP_VISIBLE') or key
+							_mm_u.handleKey(_bound_k)
+							_handled_mm = True
+						except Exception:
+							_handled_mm = False
+					if not _handled_mm and _bw_u is not None:
+						try:
+							if _is_mm_up:
+								_bw_u.call('minimap.sizeUp', [])
+							elif _is_mm_dn:
+								_bw_u.call('minimap.sizeDown', [])
+							elif _is_mm_vis:
+								_bw_u.call('minimap.visible', [])
+						except Exception:
+							pass
+					return True
+			except Exception:
+				pass
+			return False
 		def _mock_handleKey(isDown, key=0, mods=0):
+			_offh_handle_battle_utility_key(isDown, key)
 			return True
 		player.handleKey = _mock_handleKey
 
@@ -21385,6 +21886,78 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 				return float(dz)
 			except Exception:
 				return 0.0
+
+		def _offh_sync_player_reloading(aih, duration, reset_first=False, start_time=None):
+			'''Synchronize reload animation & timer on BOTH the 3D gun reticle (прицел / _gunMarker)
+			and the camera center marker (маркер камеры / aim) across all control modes.'''
+			if aih is None:
+				return
+			dur = max(0.0, float(duration or 0.0))
+			now_bw = float(BigWorld.time())
+			if dur > 0.0:
+				if start_time is None:
+					st_bw = now_bw
+					_gun_state['reload_start_bw'] = now_bw
+					_gun_state['reload_total_dur'] = dur
+				else:
+					st_bw = float(start_time)
+			else:
+				st_bw = 0.0
+				_gun_state['reload_start_bw'] = None
+				_gun_state['reload_total_dur'] = 0.0
+			try:
+				import AvatarInputHandler.aims as _aims_m
+				_g_st = getattr(_aims_m, '_g_aimState', None)
+				if isinstance(_g_st, dict) and isinstance(_g_st.get('reload'), dict):
+					if dur > 0.0:
+						_g_st['reload']['isReloading'] = True
+						_g_st['reload']['duration'] = dur
+						_g_st['reload']['startTime'] = st_bw
+					else:
+						_g_st['reload']['isReloading'] = False
+						_g_st['reload']['duration'] = 0.0
+						_g_st['reload']['startTime'] = None
+			except Exception:
+				pass
+			_aim_o = getattr(aih, 'aim', None)
+			if _aim_o is not None and hasattr(_aim_o, 'setReloading'):
+				try:
+					if reset_first and dur > 0.0:
+						_aim_o.setReloading(0.0, None)
+					_aim_o.setReloading(dur, None if (dur <= 0.0 or st_bw == now_bw) else max(0.0, now_bw - st_bw))
+				except Exception:
+					pass
+			_ctrls_d = getattr(aih, '_AvatarInputHandler__ctrls', None) or {}
+			_c_list = []
+			_act_c = getattr(aih, 'ctrl', None)
+			if _act_c is not None:
+				_c_list.append(_act_c)
+			if isinstance(_ctrls_d, dict):
+				for _ck, _cv in _ctrls_d.iteritems():
+					if _cv is not None and _cv not in _c_list and _ck in ('arcade', 'sniper', 'strategic', 'arty'):
+						_c_list.append(_cv)
+			for _co in _c_list:
+				try:
+					if hasattr(_co, 'setReloading'):
+						if reset_first and dur > 0.0:
+							try: _co.setReloading(0.0, 0.0)
+							except Exception: pass
+						try:
+							_co.setReloading(dur, None if (dur > 0.0 and st_bw == now_bw) else st_bw)
+						except TypeError:
+							_co.setReloading(dur)
+				except Exception:
+					pass
+				for _gmn_r in ('_ArcadeControlMode__gunMarker', '_SniperControlMode__gunMarker', '_StrategicControlMode__gunMarker', '_ArtyControlMode__gunMarker'):
+					_gmo = getattr(_co, _gmn_r, None)
+					if _gmo is not None and hasattr(_gmo, 'setReloading'):
+						try:
+							if reset_first and dur > 0.0:
+								try: _gmo.setReloading(0.0, 0.0)
+								except Exception: pass
+							_gmo.setReloading(dur, None if (dur > 0.0 and st_bw == now_bw) else st_bw)
+						except Exception:
+							pass
 
 		def _offh_center_arcade_aim(ctrl):
 			'''Restore retail 0.8.2 native upward arcade crosshair offset (0.0, 0.15)
@@ -22741,7 +23314,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						_pl.arena.onTeamBasePointsUpdate(_team, 0, _points, _stopped)
 				return True
 			except Exception as _nre:
-				LOG_DEBUG('LAN rules UI apply error:', str(_nre))
+				LOG_DEBUG('Offline rules UI apply error:', str(_nre))
 				return False
 
 		def _prepare_native_authority_streaming():
@@ -22836,7 +23409,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 				_offh_finish_battle(int(_result.get('winner', 0) or 0),
 					str(_result.get('reason') or 'battle finished'), True, _base_team)
 			except Exception as _nbe:
-				LOG_DEBUG('LAN battle result apply error:', str(_nbe))
+				LOG_DEBUG('Offline battle result apply error:', str(_nbe))
 
 		try:
 			BigWorld.player()._offhangar_apply_network_rules_state = _apply_network_rules
@@ -22915,7 +23488,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					return
 
 				# Period progression is local presentation, but battle rules below are
-				# calculated only by the elected LAN authority.
+				# calculated only by the elected offline authority.
 				_is_net_battle = False
 				try:
 					if getattr(player, '_offhangar_network_combat_phase', None) == 'battle':
@@ -23038,7 +23611,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_diag_seen.add(_diag_key)
 								try:
 									from gui.mods.offhangar.logging import LOG_NOTE as _CAPTURE_NOTE
-									_CAPTURE_NOTE('LAN capture check base_team=%d player_team=%d distance=%.1fm invaders=%d defenders=%d' % (
+									_CAPTURE_NOTE('Offline capture check base_team=%d player_team=%d distance=%.1fm invaders=%d defenders=%d' % (
 										base_team, _player_team, _nearest_sq ** 0.5,
 										invaders_count, defenders_count))
 								except Exception:
@@ -23154,7 +23727,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					try:
 						import traceback
 						from gui.mods.offhangar.logging import LOG_ERROR as _CAPTURE_ERROR
-						_CAPTURE_ERROR('LAN capture tick failed: %s\n%s' % (
+						_CAPTURE_ERROR('Offline capture tick failed: %s\n%s' % (
 							str(e), traceback.format_exc()))
 					except Exception:
 						pass
@@ -25028,7 +25601,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						throttle = 0
 						steer = 0
 
-					# LAN MVP: the client keeps using the existing movement/aim code for
+					# Offline: the client keeps using the existing movement/aim code for
 					# responsive presentation, while the same input is sent to the
 					# authoritative server tick for remote replication and server-side
 					# coarse fire checks.
@@ -25380,6 +25953,12 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									if _np_mgr.enabled_for(player):
 										_phys_step_chk = float(globals().get('g_offh_physics_step', 0.0) or 0.0)
 										if _phys_step_chk <= 0.0:
+											try:
+												_ar_p_pre = getattr(getattr(player, 'arena', None), 'period', 3)
+												if _ar_p_pre == 3 and hasattr(_np_mgr, 'pre_apply_player_input'):
+													_np_mgr.pre_apply_player_input(_np_mock, throttle, steer)
+											except Exception:
+												pass
 											_sim_now_pl = float(BigWorld.time())
 											_offh_perf_stop('player_physics', _perf_player_physics)
 											_offh_perf_call('native_simulation', _np_mgr.simulate_frame, mock_vehicles, dt, _sim_now_pl)
@@ -25526,17 +26105,26 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									if _ls is None or abs(_ls - _sr) >= 0.02:
 										p.value = _sr
 										_engine_state['last_speed'] = _sr
-								_mvp = loaded_models.get('_fashion_mv')
-								if _mvp is not None:
-									# Realised ~zero speed AND ~zero turn = parked: hold the scroll still.
-									# Residual native angular velocity kept the tracks rolling on a parked
-									# tank (log 33). Pivot steer (turn_velocity real) still scrolls.
-									# (v4.55: de-duplicated - this condition was checked twice in a row.)
-									if abs(_veh_velocity[0]) < 0.05 and abs(_veh_turn_velocity[0]) < 0.02:
-										_tls = _trs = 0.0
-									else:
-										_tls, _trs = _PHY.track_scroll(_pparams, _veh_velocity[0], _veh_turn_velocity[0])
-									_mvp.movementInfo = Math.Vector4(0.0, _tls, _trs, 0.0)
+							_mvp = loaded_models.get('_fashion_mv') or loaded_models.get('_fashion')
+							if _mvp is not None:
+								_eff_v_tr = float(_veh_velocity[0])
+								_eff_rv_tr = float(_veh_turn_velocity[0])
+								# Eliminate start-from-stop track lag: as soon as throttle/steer is applied
+								# and the hull begins to accelerate, feed immediate initial track speed so
+								# tracks and road wheels start spinning on the exact first frame of movement!
+								if abs(throttle) > 0.01 and abs(_eff_v_tr) < 0.65:
+									_kick_v = 0.65 * (1.0 if throttle > 0.0 else -1.0)
+									if abs(_eff_v_tr) < abs(_kick_v):
+										_eff_v_tr = _kick_v
+								if abs(steer) > 0.01 and abs(_eff_rv_tr) < 0.12:
+									_kick_rv = 0.12 * (1.0 if steer > 0.0 else -1.0)
+									if abs(_eff_rv_tr) < abs(_kick_rv):
+										_eff_rv_tr = _kick_rv
+								if abs(_eff_v_tr) < 0.008 and abs(_eff_rv_tr) < 0.008 and abs(throttle) <= 0.01 and abs(steer) <= 0.01:
+									_tls = _trs = 0.0
+								else:
+									_tls, _trs = _PHY.track_scroll(_pparams, _eff_v_tr, _eff_rv_tr)
+								_mvp.movementInfo = Math.Vector4(0.0, _tls, _trs, 0.0)
 						except Exception:
 							pass
 						try:
@@ -25599,7 +26187,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										if _fb_fash is not None and _fb_mgr.bind_fashion(_np_mock, _fb_fash):
 											player._offh_fashion_native_bound = True
 											player._offh_fashion_ref = _fb_fash
-											loaded_models['_fashion_mv'] = None
+											loaded_models['_fashion_mv'] = _fb_fash
 											LOG_NOTE('NATIVE_PLAYER fashion bound to native filter (suspension live)')
 									except Exception as _fbe:
 										LOG_NOTE('NATIVE_PLAYER fashion native bind failed: %s' % str(_fbe))
@@ -25868,10 +26456,12 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								elif _veh_airborne[0]:
 									# Airborne: freeze track movementInfo and prevent C++ swinging excitation during falls
 									_tls = _trs = 0.0
-								elif abs(_veh_velocity[0]) < 0.05 and abs(_veh_turn_velocity[0]) < 0.02:
+								elif abs(_veh_velocity[0]) < 0.008 and abs(_veh_turn_velocity[0]) < 0.008 and abs(throttle) <= 0.01 and abs(steer) <= 0.01:
 									_tls = _trs = 0.0
 								else:
-									_tls, _trs = _PHY.track_scroll(_pparams, _veh_velocity[0], _veh_turn_velocity[0])
+									_eff_v_p = _veh_velocity[0] if abs(_veh_velocity[0]) >= 0.65 or abs(throttle) <= 0.01 else (0.65 if throttle > 0 else -0.65)
+									_eff_rv_p = _veh_turn_velocity[0] if abs(_veh_turn_velocity[0]) >= 0.12 or abs(steer) <= 0.01 else (0.12 if steer > 0 else -0.12)
+									_tls, _trs = _PHY.track_scroll(_pparams, _eff_v_p, _eff_rv_p)
 								_mvp.movementInfo = Math.Vector4(0.0, _tls, _trs, 0.0)
 							except Exception:
 								pass
@@ -27591,10 +28181,18 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								if 'shotDispersionFactors' in td.gun if isinstance(td.gun, dict) else hasattr(td.gun, 'shotDispersionFactors'):
 									_gun_state['after_shot'] = td.gun['shotDispersionFactors'].get('afterShot', 1.5) if isinstance(td.gun, dict) else td.gun.shotDispersionFactors.get('afterShot', 1.5)
 								_gun_state['aim_time'] = td.gun.get('aimingTime', 2.0) if isinstance(td.gun, dict) else getattr(td.gun, 'aimingTime', 2.0)
+								_gun_state['burst_size'] = 1
+								if 'burst' in td.gun if isinstance(td.gun, dict) else hasattr(td.gun, 'burst'):
+									try:
+										_burst = td.gun['burst'] if isinstance(td.gun, dict) else td.gun.burst
+										if _burst and int(_burst[0]) > 1:
+											_gun_state['burst_size'] = int(_burst[0])
+									except Exception:
+										pass
 								if 'clip' in td.gun if isinstance(td.gun, dict) else hasattr(td.gun, 'clip'):
 									_clip = td.gun['clip'] if isinstance(td.gun, dict) else td.gun.clip
-									_gun_state['clip_size'] = _clip[0]
-									_gun_state['clip_reload'] = _clip[1]
+									_gun_state['clip_size'] = max(1, int(_clip[0]))
+									_gun_state['clip_reload'] = float(_clip[1])
 								_gun_state['reload'] = td.gun.get('reloadTime', 5.0) if isinstance(td.gun, dict) else getattr(td.gun, 'reloadTime', 5.0)
 
 								_gun_state['ammo'] = 45
@@ -27614,6 +28212,16 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									{'slot': 4, 'tag': 'medkit', 'name': 'smallmedkit', 'icon': '../maps/icons/artefact/smallMedkit.png', 'used': False},
 									{'slot': 5, 'tag': 'extinguisher', 'name': 'handextinguishers', 'icon': '../maps/icons/artefact/handExtinguishers.png', 'used': False}
 								]
+								# the results builder reads from here what was fired and used up
+								globals()['g_offh_gun_state'] = _gun_state
+								try:
+									from gui.mods.offhangar import career as _career_eq
+									if _career_eq.is_active():
+										# a career tank carries only the consumables fitted in the garage;
+										# the list is filled from them further down
+										_gun_state['consumables'] = []
+								except Exception:
+									pass
 
 								try:
 									from CurrentVehicle import g_currentVehicle
@@ -27866,9 +28474,12 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										except Exception as ex: LOG_DEBUG('SHELL SLOT FAIL:', str(ex))
 
 										try:
-											import AvatarInputHandler.aims as aim
-											aim.setClipParams(_gun_state['clip_size'], 1)
-											aim.setAmmoStock(_gun_state['ammo_%d' % first_active], _gun_state['clip'], False)
+											_aim_gi = getattr(g_offline_aih, 'aim', None)
+											if _aim_gi is not None:
+												if hasattr(_aim_gi, 'setClipParams'):
+													_aim_gi.setClipParams(_gun_state['clip_size'], _gun_state.get('burst_size', 1))
+												if hasattr(_aim_gi, 'setAmmoStock'):
+													_aim_gi.setAmmoStock(_gun_state['ammo_%d' % first_active], _gun_state['clip'], False)
 
 											# Vynutit reset ukazatele zdraví v GUI!
 											from gui import WindowsManager
@@ -27946,6 +28557,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										except Exception as _wire_e:
 											LOG_DEBUG('wire equipment methods err:', str(_wire_e))
 										_gun_state['GUI_INIT'] = True
+										_gun_state['load_started'] = False
+										_gun_state['last_aim'] = None
 										LOG_DEBUG('OfflineBattle: GUI panel initialized!')
 								except Exception as e:
 									LOG_DEBUG('OfflineBattle GUI Init Error:', str(e))
@@ -28077,9 +28690,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_pg = getattr(_bwg, 'consumablesPanel', None) if _bwg is not None else None
 										if _pg is not None:
 											_pg.setCoolDownTime(_si_g, _gun_state['reloadTime'])
+										_offh_sync_player_reloading(g_offline_aih, _gun_state['reloadTime'], reset_first=True)
 										_aimg = getattr(g_offline_aih, 'aim', None)
 										if _aimg is not None:
-											_aimg.setReloading(_gun_state['reloadTime'], None)
 											_aimg.setAmmoStock(_gun_state['ammo_%d' % _si_g], 0, False)
 									except Exception as _lse:
 										LOG_DEBUG('initial load UI err:', str(_lse))
@@ -28089,11 +28702,20 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_gun_state['reloadTime'] -= dt
 								if _gun_state['reloadTime'] <= 0:
 									_gun_state['reloadTime'] = 0.0
-									if _gun_state['clip'] == 0:
+									if int(_gun_state.get('clip', 0) or 0) <= 0:
 										# Never more rounds than are actually carried - a near-empty ammo type
 										# used to refill to the full magazine size.
-										_si_r = _gun_state.get('shot_index', 0)
-										_gun_state['clip'] = min(_gun_state['clip_size'], _gun_state.get('ammo_%d' % _si_r, 0) or 0)
+										_si_r = int(_gun_state.get('shot_index', 0) or 0)
+										_avail_r = int(_gun_state.get('ammo_%d' % _si_r, 0) or 0)
+										if _avail_r <= 0:
+											for _alt_i in range(3):
+												if int(_gun_state.get('ammo_%d' % _alt_i, 0) or 0) > 0:
+													_si_r = _alt_i
+													_gun_state['shot_index'] = _si_r
+													_gun_state['next_shot_index'] = _si_r
+													_avail_r = int(_gun_state.get('ammo_%d' % _si_r, 0) or 0)
+													break
+										_gun_state['clip'] = min(int(_gun_state.get('clip_size', 1) or 1), max(0, _avail_r))
 
 									# Play mechanical gun reload sound FX (with persistent PySound handle)
 									try:
@@ -28110,11 +28732,44 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											shot_idx = _gun_state.get('shot_index', 0)
 											panel.setShellQuantityInSlot(shot_idx, _gun_state['ammo_%d' % shot_idx], _gun_state['clip'])
 											panel.setCoolDownTime(shot_idx, 0.0)
+										_offh_sync_player_reloading(g_offline_aih, 0.0, reset_first=False)
 										aim = getattr(g_offline_aih, 'aim', None)
 										if aim:
-											aim.setReloading(0.0, None)
 											shot_idx = _gun_state.get('shot_index', 0)
 											aim.setAmmoStock(_gun_state['ammo_%d' % shot_idx], _gun_state['clip'], True if _gun_state['clip'] == _gun_state['clip_size'] else False)
+									except Exception:
+										pass
+							elif _period_g == 3 and int(_gun_state.get('clip', 0) or 0) <= 0 and float(_gun_state.get('reloadTime', 0.0) or 0.0) <= 0.0:
+								# Self-healing autoloader/gun watchdog: if the breech/drum is empty and no reload
+								# is currently ticking, automatically initiate a reload on the current or next stocked shell!
+								_si_wd = int(_gun_state.get('shot_index', 0) or 0)
+								if int(_gun_state.get('ammo_%d' % _si_wd, 0) or 0) <= 0:
+									for _wd_i in range(3):
+										if int(_gun_state.get('ammo_%d' % _wd_i, 0) or 0) > 0:
+											_si_wd = _wd_i
+											_gun_state['shot_index'] = _si_wd
+											_gun_state['next_shot_index'] = _si_wd
+											break
+								if int(_gun_state.get('ammo_%d' % _si_wd, 0) or 0) > 0:
+									try:
+										_pm_wd = mock_vehicles.get(getattr(player, 'playerVehicleID', -1))
+										_rld_wd = float(_gun_state.get('reload', 5.0) or 5.0) * (_crew_factor(_pm_wd, 'reload') * _module_factor(_pm_wd, 'reload') if _pm_wd is not None else 1.0)
+									except Exception:
+										_rld_wd = float(_gun_state.get('reload', 5.0) or 5.0)
+									_gun_state['clip'] = 0
+									_gun_state['reloadTime'] = max(0.5, _rld_wd)
+									try:
+										from gui import WindowsManager as _wm_wd
+										_bw_wd = getattr(_wm_wd.g_windowsManager, 'battleWindow', None)
+										_pnl_wd = getattr(_bw_wd, 'consumablesPanel', None) if _bw_wd is not None else None
+										if _pnl_wd is not None:
+											_pnl_wd.setCurrentShell(_si_wd)
+											_pnl_wd.setShellQuantityInSlot(_si_wd, _gun_state['ammo_%d' % _si_wd], 0)
+											_pnl_wd.setCoolDownTime(_si_wd, _gun_state['reloadTime'])
+										_offh_sync_player_reloading(g_offline_aih, _gun_state['reloadTime'], reset_first=True)
+										_aim_wd = getattr(g_offline_aih, 'aim', None)
+										if _aim_wd is not None:
+											_aim_wd.setAmmoStock(_gun_state['ammo_%d' % _si_wd], 0, False)
 									except Exception:
 										pass
 						except Exception as e:
@@ -28388,7 +29043,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								if aim and aim != _gun_state.get('last_aim'):
 									_gun_state['last_aim'] = aim
 									try:
-										if hasattr(aim, 'setClipParams'): aim.setClipParams(_gun_state.get('clip_size', 1), 1)
+										if hasattr(aim, 'setClipParams'): aim.setClipParams(_gun_state.get('clip_size', 1), _gun_state.get('burst_size', 1))
 										if hasattr(aim, 'setAmmoStock'):
 											_cur_shot_idx = _gun_state.get('shot_index', 0)
 											_cur_ammo_cnt = _gun_state.get('ammo_%d' % _cur_shot_idx, _gun_state.get('ammo_0', 50))
@@ -28401,9 +29056,13 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										if hasattr(aim, 'setReloading'):
 											_r_time = _gun_state.get('reloadTime', 0.0)
 											if _r_time > 0 and getattr(getattr(player, 'arena', None), 'period', 3) == 3:
-												aim.setReloading(_r_time, None)
+												_tot_d = float(_gun_state.get('reload_total_dur') or _r_time)
+												_st_bw = _gun_state.get('reload_start_bw')
+												if _st_bw is None:
+													_st_bw = float(BigWorld.time()) - max(0.0, _tot_d - _r_time)
+												_offh_sync_player_reloading(g_offline_aih, _tot_d, reset_first=False, start_time=_st_bw)
 											else:
-												aim.setReloading(0.0, None)
+												_offh_sync_player_reloading(g_offline_aih, 0.0, reset_first=False)
 									except Exception as e: LOG_DEBUG('CRITICAL ERROR IN K KEY:', e); import traceback; LOG_DEBUG(traceback.format_exc())
 						except Exception as e:
 							import traceback
@@ -28810,7 +29469,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							_wreck_mass = float((_wreck_params or {}).get('mass', 25000.0) or 25000.0)
 							_wreck_body = getattr(
 								_frame_vehicle, '_offh_driver_frame_body', None)
-							if _wreck_body is None:
+							if _wreck_body is None or not _wreck_body.get('is_wreck', False):
 								_wreck_body = {
 									'id': _ai_driver.traffic_identity(
 										_frame_eid, getattr(
@@ -28964,6 +29623,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					try:
 						if _ai_director is not None and hasattr(_ai_director, 'update_wrecks'):
 							_ai_director.update_wrecks(_driver_frame)
+						_nav_w_upd = getattr(player, '_offh_terrain_navigator', None)
+						if _nav_w_upd is not None and getattr(_nav_w_upd, 'grid', None) is not None and hasattr(_nav_w_upd.grid, 'update_dynamic_wrecks'):
+							_nav_w_upd.grid.update_dynamic_wrecks(_driver_frame, _nav_w_upd)
 					except Exception:
 						pass
 					# Two maximum hull radii plus four metres of per-frame motion slop
@@ -28992,10 +29654,16 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							except Exception:
 								_sub_map_name = '04_himmelsdorf'
 						from gui.mods.offhangar.ai import bot_subengine as _bot_sub
-						_bot_sub.start_battle_subengine(_sub_map_name)
+						if not getattr(player, '_offh_sub_started', False):
+							player._offh_sub_started = True
+							_bot_sub.start_battle_subengine(_sub_map_name)
+							LOG_NOTE('SUBENGINE: battle subengine active for map %s (%d solid obbs loaded)' % (
+								_sub_map_name, len(_bot_sub._SPATIAL_GRID.solid_obbs)))
 						_offh_perf_call('subengine', _bot_sub.tick_battle_subengine, mock_vehicles, _player_vehicle_id, _sub_map_name)
-				except Exception:
-					pass
+						for _c_msg in _bot_sub.poll_chat():
+							_offh_chat_send(_c_msg['vid'], _c_msg.get('text', ''), _c_msg.get('common', False), _c_msg.get('event', '?'), _c_msg.get('target'))
+				except Exception as _sub_err:
+					LOG_ERROR('SUBENGINE_TICK_ERR: %s' % (_sub_err,))
 				_ai_frame_budget = _offh_ai_frame_budget_plan(_local_ai_ids, dt)
 				_order_refresh_ids = _ai_frame_budget['order']
 				_nav_refresh_ids = _ai_frame_budget['nav']
@@ -29004,6 +29672,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 				_order_refresh_horizon = _ai_frame_budget['order_horizon']
 				_nav_refresh_horizon = _ai_frame_budget['nav_horizon']
 				_driver_refresh_horizon = _ai_frame_budget['driver_horizon']
+				_ai_orders_run_this_frame = 0
 				if not _is_replay_playing_early and _native_body_manager_frame is not None and _network_simulation_authority:
 					# physics_hz (config, 0 = off): solve the native batch at a fixed
 					# rate instead of on every rendered frame. simulate_frame() takes a
@@ -29299,10 +29968,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_fallback_gun_sound(_p_td_rp, loaded_models.get('chassis') or loaded_models.get('hull') or loaded_models.get('gun'))
 									try:
 										_rld_rp = float(_gun_state.get('reload', 5.0) or 5.0)
-										_aim_rp = getattr(g_offline_aih, 'aim', None)
-										if _aim_rp is not None:
-											_aim_rp.setReloading(0.0, None)
-											_aim_rp.setReloading(_rld_rp, None)
+										_offh_sync_player_reloading(g_offline_aih, _rld_rp, reset_first=True)
 									except Exception:
 										pass
 								elif _sh_mv is not None:
@@ -30041,18 +30707,20 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_order_source = ('network' if _network_ai is not None and
 									                 getattr(_network_ai, 'ready', False) else 'local')
 									_order_cache = getattr(m_veh, '_offh_ai_order_cache', None)
+									_allow_wp_fast_refresh = (_ai_orders_run_this_frame < 3)
 									_order_cache_matches = (
-										not _wp_reached_fast and
+										(not _wp_reached_fast or not _allow_wp_fast_refresh) and
 										isinstance(_order_cache, tuple) and len(_order_cache) == 3 and
 										_order_cache[0] == _order_source)
 									_order_cache_fresh = (
 										_order_cache_matches and
 										float(_ai_now) < float(_order_cache[1]))
-									_order_refresh_now = _offh_ai_refresh_due(
-										eid in _order_refresh_ids, _order_cache_matches,
-										_order_cache_fresh,
-										_order_cache[1] if _order_cache_matches else 0.0,
-										_ai_now, _order_refresh_horizon)
+									_order_refresh_now = (
+										_ai_orders_run_this_frame < 2 and _offh_ai_refresh_due(
+											eid in _order_refresh_ids, _order_cache_matches,
+											_order_cache_fresh,
+											_order_cache[1] if _order_cache_matches else 0.0,
+											_ai_now, _order_refresh_horizon)) if (_order_cache is not None) else (_ai_orders_run_this_frame < 3)
 									if _order_cache_matches and not _order_refresh_now:
 										_ai_order = _order_cache[2]
 										if not _order_cache_fresh:
@@ -30061,6 +30729,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_ai_order = _order_cache[2]
 										_offh_perf_count('order_deferred')
 									else:
+										_ai_orders_run_this_frame += 1
 										_offh_perf_count('order_refresh')
 										if _order_source == 'network':
 											from gui.mods.offhangar.network_battle import authoritative_bot_order
@@ -30186,13 +30855,18 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											_live_d_occ = math.hypot(float(_live_tp.x) - float(m_veh.position.x), float(_live_tp.z) - float(m_veh.position.z))
 											_los_prev_ok = bool(getattr(m_veh, '_offh_ai_los_clear', False)) and (getattr(m_veh, '_offh_ai_los_target', None) == _ai_target_id)
 											_mtn_blk_ord = False
-											if not _is_spg_ord_pre and _ai_director is not None:
+											_mtn_c_obj = getattr(m_veh, '_offh_mtn_blk_cache', None)
+											if (_mtn_c_obj is not None and (_ai_now - _mtn_c_obj[0]) < 0.28 and
+													_mtn_c_obj[1] == _ai_target_id):
+												_mtn_blk_ord = _mtn_c_obj[2]
+											elif not _is_spg_ord_pre and _ai_director is not None:
 												try:
 													_mtn_blk_ord = bool(_ai_director._is_mountain_blocked(
 														(float(m_veh.position.x), float(m_veh.position.y), float(m_veh.position.z)),
 														(float(_live_tp.x), float(_live_tp.y), float(_live_tp.z))))
 												except Exception:
 													_mtn_blk_ord = False
+												m_veh._offh_mtn_blk_cache = (_ai_now, _ai_target_id, _mtn_blk_ord)
 											m_veh._offh_mtn_blocked = _mtn_blk_ord
 											# v12.8 Zero-Dementia Corner & Wreck Pre-Aim:
 											# Within 195m (230m for TDs), or within 165m even behind a building corner/wreck,
@@ -30396,14 +31070,13 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									if _nav_distance > 6.5 and not _is_direct_3d_orbit and _ai_order.get('combat_mode', 'route') not in ('cliff_dive_ram', 'hill_descent_flank'):
 										_nav_mode = _ai_order.get('combat_mode', 'route')
 										_nav_index = int(_ai_order.get('route_index', 0))
-										# LAN server route orders used the name "advance" while the
+										# offline server route orders used the name "advance" while the
 										# local planner used "route". Both are the same strategic state.
 										if _nav_mode in ('base_defense', 'squad_defend_base'):
 											_nav_key = ('local', int(eid), 'base_defense',
 												_ai_order.get('defense_base_id', my_team))
 											_nav_anchor = None
-										elif (_nav_mode in ('route', 'advance') and
-										        _ai_target_id is None):
+										elif _nav_mode in ('route', 'advance'):
 											_nav_key = ('route', int(my_team),
 											            _ai_order.get('route_id', 'direct'), _nav_index)
 											_nav_anchor = (_ai_order.get('route_anchor')
@@ -30459,8 +31132,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											_nav_cache_fresh = (
 												_nav_cache_matches and not _nav_step_reached and
 												float(_ai_now) < float(_nav_cache[1]))
+											_last_nav_at = float(getattr(m_veh, '_offh_last_nav_eval_at', 0.0) or 0.0)
+											_nav_cooldown_ok = (float(_ai_now) - _last_nav_at) >= 0.12
 											_nav_refresh_now = (
-												(not _nav_cache_matches and _nav_distance > 7.5 and _navigator.grid.prebaked) or
+												(_nav_cooldown_ok and not _nav_cache_matches and _nav_distance > 7.5 and _navigator.grid.prebaked) or
 												_offh_ai_refresh_due(
 													eid in _nav_refresh_ids, _nav_cache_matches,
 													_nav_cache_fresh,
@@ -30494,6 +31169,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 													'nav_target', _navigator.next_target, eid,
 													_current_nav_pos, drive_pos, _nav_key, _ai_now,
 													_nav_anchor, _avoid_points)
+												m_veh._offh_last_nav_eval_at = float(_ai_now)
 												try:
 													if hasattr(_navigator, 'active_path_for'):
 														m_veh._offh_live_3d_path = _navigator.active_path_for(eid)
@@ -30727,8 +31403,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											target_pos, int(eid), int(_ai_target_id), my_team)
 										m_veh._offh_ally_sidestep_cache = (int(_ai_target_id), float(_ai_now) + 0.35, _ally_step_p)
 									if _ally_step_p is not None:
-										# Never force a turretless casemate TD in combat (< 175m) to turn its hull 90 deg sideways to sidestep an ally!
-										if not (_is_casemate_td_ord and _dist_to_tgt_pre <= 175.0):
+										# Only sidestep an ally when stationary/firing in open engagement modes with clear LoS — NEVER hijack 'route' or tactical pocket locomotion!
+										if (_tactical_mode in ('engage', 'support_fire', 'snipe', 'support_snipe') and
+												bool(getattr(m_veh, '_offh_ai_los_clear', False)) and
+												not (_is_casemate_td_ord and _dist_to_tgt_pre <= 175.0)):
 											drive_pos = _ally_step_p
 											_ai_throttle_override = None
 										m_veh._offh_ally_blocks_fire = True
@@ -30764,18 +31442,16 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 												m_veh._offh_aim_occluded = False
 												if int(eid) not in _sids_cur:
 													_tc_obj['shootable_by_ids'] = tuple(list(_sids_cur) + [int(eid)])
-													m_veh._offh_ai_order_cache = None
 										else:
 											if int(eid) in _sids_cur:
 												_tc_obj['shootable_by_ids'] = tuple(x for x in _sids_cur if int(x) != int(eid))
-												m_veh._offh_ai_order_cache = None
 								except Exception:
 									pass
 								# CRITICAL FIX: Only seek LoS when _los_ok_now is FALSE!
 								# Previously, missing `not _los_ok_now` wiped `_ai_throttle_override = 0.0` and replaced a stationary
 								# firing position with a lateral navgrid node, causing turretless TDs to turn 90 deg sideways in front of enemies!
 								_td_recent_los = bool(_is_casemate_td_ord and _dist_to_tgt_pre <= 135.0 and (float(_ai_now) - float(getattr(m_veh, '_offh_last_los_ok_at', -99.0) or -99.0)) <= 3.5)
-								if not _los_ok_now and _tactical_mode not in ('reload_cover', 'take_cover', 'cover_return', 'withdraw', 'retreat', 'solo_spg_hide', 'hold', 'defense_hold', 'cover_hold', 'snipe', 'support_fire'):
+								if not _los_ok_now and _tactical_mode not in ('route', 'advance', 'punish_peek', 'bait_juke_out', 'bait_juke_back', 'flank', 'circle_of_death', 'wolfpack_encircle', 'reload_cover', 'take_cover', 'cover_return', 'withdraw', 'retreat', 'solo_spg_hide', 'hold', 'defense_hold', 'cover_hold', 'snipe', 'support_fire', 'capture_base'):
 									if not _td_recent_los:
 										if _ai_throttle_override is not None and abs(float(_ai_throttle_override)) <= 0.001:
 											_ai_throttle_override = None
@@ -31010,33 +31686,28 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									if abs(_driver_dy) > 5.0 or _d_dist_sq > 576.0:
 										continue
 									if _is_wreck_nb:
-										# 1) If this wreck is our active hull-down shield cover, let the bot snuggle right behind it (>=2.2m) without repulsion!
-										if _wreck_cov_id is not None and int(_driver_eid) == int(_wreck_cov_id) and _d_dist_sq >= 4.84:
+										# 1) If this wreck is our active hull-down shield cover, NEVER treat it as an obstacle that pushes bot away!
+										if _wreck_cov_id is not None and int(_driver_eid) == int(_wreck_cov_id):
 											continue
-										# 2) Perceive wrecks up to 18.5m (342.25 m^2) ahead so bots smoothly steer around them!
-										if _d_dist_sq > 342.25 or _driver_intent == 'hold':
-											continue
-										_to_wx = float(drive_pos[0]) - float(m_veh.position.x)
-										_to_wz = float(drive_pos[2]) - float(m_veh.position.z)
-										_to_wl = (_to_wx * _to_wx + _to_wz * _to_wz) ** 0.5
-										if _to_wl < 2.2:
-											continue
-										_w_dl = (_d_dist_sq ** 0.5) if _d_dist_sq > 0.01 else 1.0
-										_w_dot = (_driver_dx * _to_wx + _driver_dz * _to_wz) / (_w_dl * _to_wl)
-										if _w_dot < 0.22:
+										# 2) Perceive wrecks up to 20.0m (400.0 m^2) in all directions so bots never turn or back into corpses!
+										if _d_dist_sq > 400.0 or _driver_intent == 'hold':
 											continue
 
 									_driver_neighbours.append(_driver_body)
 								try:
 									_wreck_neighbour_count = len([_dn for _dn in _driver_neighbours if _dn.get('is_wreck', False)])
-									if _wreck_neighbour_count > 0 and int(getattr(m_veh, '_offh_ai_oscillations', 0) or 0) >= 3 and _hoisted_navigator is not None:
-										try:
-											m_veh._offh_nav_target_cache = None
-											_hoisted_navigator.grid.remember_failed_segment(
-												(float(m_veh.position.x), float(m_veh.position.y), float(m_veh.position.z)),
-												drive_pos, _ai_now, ttl=45.0, penalty=450.0)
-										except Exception:
-											pass
+									# Only record a gentle short-lived segment penalty after a genuine prolonged stall (>= 6.5s), gated by a 4.0s cooldown so we NEVER wipe A* cache every frame!
+									if float(getattr(m_veh, '_ai_stuck_timer', 0.0) or 0.0) >= 6.5 and _hoisted_navigator is not None:
+										_last_fseg_t = float(getattr(m_veh, '_offh_last_fseg_at', -999.0) or -999.0)
+										if (float(_ai_now) - _last_fseg_t) >= 4.0:
+											m_veh._offh_last_fseg_at = float(_ai_now)
+											try:
+												m_veh._offh_nav_target_cache = None
+												_hoisted_navigator.grid.remember_failed_segment(
+													(float(m_veh.position.x), float(m_veh.position.y), float(m_veh.position.z)),
+													drive_pos, _ai_now, ttl=12.0, penalty=45.0)
+											except Exception:
+												pass
 									if _wreck_neighbour_count > 0:
 										_now_wobs = time.time()
 										_last_wobs = globals().get('g_offh_wreck_obstacle_log_at', 0.0)
@@ -31061,10 +31732,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_aim_diff_for_rev = (_aim_target_yaw - float(m_veh.yaw) + math.pi) % (2.0 * math.pi) - math.pi
 								_b_tags_rev = getattr(getattr(_td, 'type', None), 'tags', None) or ()
 								_can_tac_rev = (
-									(_ai_target_id is not None or (_ai_throttle_override is not None and float(_ai_throttle_override) < -0.1)) and
-									(_tactical_mode in ('withdraw', 'retreat', 'lone_wolf_retreat', 'hit_relocate', 'arty_evade_relocate', 'take_cover', 'reload_cover', 'cover_return', 'bait', 'bait_twitch_back', 'bait_juke_back', 'squad_defend_base', 'flank', 'advance_contact') or
-									 (_ai_throttle_override is not None and float(_ai_throttle_override) < -0.1)) and
-									(abs(_aim_diff_for_rev) <= 1.85 or (_ai_throttle_override is not None and float(_ai_throttle_override) < -0.1))
+									not _is_spg_veh_ord and
+									((_ai_target_id is not None and _enemy_dist <= 220.0 and abs(_aim_diff_for_rev) <= 2.25) or
+									 (_ai_throttle_override is not None and float(_ai_throttle_override) < -0.05) or
+									 (_tactical_mode in ('withdraw', 'retreat', 'lone_wolf_retreat', 'hit_relocate', 'arty_evade_relocate', 'take_cover', 'reload_cover', 'cover_return', 'cover_hold', 'bait', 'bait_twitch_back', 'bait_juke_back') and abs(_aim_diff_for_rev) <= 2.35))
 								)
 								_casemate_recent_los_halt = bool(
 									_is_casemate_td_ord and _ai_target_id is not None and _enemy_dist <= 85.0 and
@@ -31109,7 +31780,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_own_velocity, _own_half_length, _own_half_width,
 										_driver_intent, _can_tac_rev)
 									try:
-										m_veh._offh_is_uphill = bool((getattr(_ai_driver, 'states', {}).get(eid) or {}).get('is_uphill', False))
+										_st_drv_now = getattr(_ai_driver, 'states', {}).get(eid) or {}
+										m_veh._offh_is_uphill = bool(_st_drv_now.get('is_uphill', False))
 									except Exception:
 										m_veh._offh_is_uphill = False
 								# A clear-road steering answer remains valid longer than an
@@ -31259,8 +31931,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_turret_lag = abs((float(m_veh.yaw) + float(getattr(m_veh, '_turret_yaw', 0.0) or 0.0) - _aim_target_yaw + math.pi) % (2.0 * math.pi) - math.pi)
 									_hull_rear_err = abs((_aim_target_yaw - float(m_veh.yaw) + math.pi) % (2.0 * math.pi) - math.pi)
 									_ht_was_turning = bool(getattr(m_veh, '_offh_ht_hull_aim', False))
-									if _ai_target_id is not None and (_enemy_dist < 40.0 or (_enemy_dist <= 75.0 and _hull_rear_err > 1.85)):
-										if _turret_lag > 0.75 or _hull_rear_err > 1.85:
+									if _ai_target_id is not None and (_enemy_dist < 45.0 or (_enemy_dist <= 250.0 and _hull_rear_err > 1.35)):
+										if _turret_lag > 0.75 or _hull_rear_err > 1.35:
 											_ht_was_turning = True
 										elif _turret_lag < 0.22 and _hull_rear_err < 0.75:
 											_ht_was_turning = False
@@ -31313,9 +31985,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										m_veh._offh_tac_rev_started_at = _rev_started_at
 									m_veh._offh_tac_rev_last_at = float(_ai_now)
 									_rev_dur = float(_ai_now) - _rev_started_at
-									# Only reverse if threat is in front of hull (<= 60 deg), cover point is behind rear (>= 123 deg from nose) within 16m, and reverse duration <= 3.5s!
+									# v13.2 Zero-Rear-Exposure Reverse Override:
 									_aim_diff_for_rev = (_aim_target_yaw - float(m_veh.yaw) + math.pi) % (2.0 * math.pi) - math.pi
-									if abs(_aim_diff_for_rev) <= 1.05 and _drive_yaw_err >= 2.15 and 1.96 < _rdist_sq <= 256.0 and _rev_dur <= 3.5:
+									if abs(_aim_diff_for_rev) <= 1.55 and _drive_yaw_err >= 1.38 and 1.20 < _rdist_sq <= 4225.0 and _rev_dur <= 14.0:
 										_rev_yaw = (float(m_veh.yaw) + math.pi) % (2.0 * math.pi)
 										_rear_veh_blocked = False
 										for _nb_v in (mock_vehicles.itervalues() if hasattr(mock_vehicles, 'itervalues') else mock_vehicles.values()):
@@ -31345,10 +32017,34 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											m_veh._last_turn_cmd = float(turn_dir or 0.0)
 										throttle = _req_th
 									else:
-										# Otherwise keep forward driver throttle & steering so the tank never turns its rear toward the enemy!
-										pass
+										# NEVER allow forward steering toward a rear retreat point when an enemy is in front!
+										throttle = 0.0
+										turn_dir = 0.0 if abs(_aim_diff_for_rev) <= 0.35 else _ai_driver.steering_turn(_aim_target_yaw, m_veh.yaw, getattr(m_veh, '_veh_turn_velocity', 0.0))
+										m_veh._last_turn_cmd = float(turn_dir or 0.0)
 								else:
 									throttle = _req_th
+							# v13.2 Universal Anti-Rear-Exposure Guard ("боты становятся задом к противнику"):
+							# If a non-SPG bot has an active enemy within 210m in front of its hull and LocalDriver picked a forward/pivot
+							# heading that points > 98 deg away from the enemy, convert it to tactical_reverse (or hold front armor)
+							# so the bot NEVER turns its hull 180 deg around in front of the enemy!
+							if (_battle_active and not _is_spg_veh_ord and _ai_target_id is not None and _enemy_dist <= 210.0 and
+									throttle >= 0.0 and _driver_mode in ('drive', 'avoid', 'pivot') and
+									_tactical_mode in ('withdraw', 'retreat', 'lone_wolf_retreat', 'reload_cover', 'take_cover', 'cover_return', 'hit_relocate', 'arty_evade_relocate', 'bait', 'bait_twitch_back', 'bait_juke_back')):
+								_tgt_vs_enemy = abs((float(target_yaw) - float(_aim_target_yaw) + math.pi) % (2.0 * math.pi) - math.pi)
+								_hull_vs_enemy = abs((float(m_veh.yaw) - float(_aim_target_yaw) + math.pi) % (2.0 * math.pi) - math.pi)
+								if _tgt_vs_enemy > 1.65 and _hull_vs_enemy <= 1.55:
+									_rev_y_chk = (float(m_veh.yaw) + math.pi) % (2.0 * math.pi)
+									if _offh_ai_direction_clear(m_veh, _rev_y_chk, _ai_now, _ai_space_id):
+										throttle = -0.85
+										_driver_mode = 'tactical_reverse'
+										m_veh._offh_ai_driver_mode = _driver_mode
+										_front_rev_g = (float(target_yaw) + math.pi) % (2.0 * math.pi)
+										turn_dir = -_ai_driver.steering_turn(_front_rev_g, m_veh.yaw, -getattr(m_veh, '_veh_turn_velocity', 0.0))
+										m_veh._last_turn_cmd = float(turn_dir or 0.0)
+									else:
+										throttle = 0.0
+										turn_dir = 0.0 if _hull_vs_enemy <= 0.30 else _ai_driver.steering_turn(_aim_target_yaw, m_veh.yaw, getattr(m_veh, '_veh_turn_velocity', 0.0))
+										m_veh._last_turn_cmd = float(turn_dir or 0.0)
 							# v12.5 Route Speed Governor, Steep Downhill Cliff Brake & Corner Braking across all 33 maps:
 							if _battle_active and throttle > 0.05 and isinstance(_ai_order, dict):
 								_max_spd_ord = _ai_order.get('max_speed_mps')
@@ -31393,11 +32089,11 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										m_veh._offh_stationary_idle_since = None
 								if (_ai_target_id is not None and
 										getattr(m_veh, '_offh_gun_pitch_limited', False) and
-										_los_verified and _driver_mode == 'arrived' and
-										_tactical_mode not in ('reload_cover', 'take_cover', 'cover_return', 'hold', 'withdraw', 'retreat')):
-									if abs(throttle) < 0.05 and target_pos is not None and _enemy_dist < 12.0:
-										# Only if in point-blank clinch (< 12m) with gun depression limited, back up slightly to depress gun!
-										throttle = -0.45
+										_enemy_dist < 14.5 and target_pos is not None):
+									# Tall tank in close clinch (<14.5m) with gun depression limited: back up and turn hull toward enemy so gun can depress!
+									throttle = -0.80
+									_aim_y_cl = math.atan2(float(target_pos[0]) - float(m_veh.position.x), float(target_pos[2]) - float(m_veh.position.z))
+									turn_dir = _ai_driver.steering_turn(_aim_y_cl, m_veh.yaw, getattr(m_veh, '_veh_turn_velocity', 0.0))
 								# v8.5: Stop-to-aim fire discipline ONLY applies to TDs, SPGs, and long-range Heavies (>=75m).
 								# Light tanks (LT) and Medium tanks (MT) NEVER slam on the brakes in front of enemies to sit still!
 								_bot_cls_aim = str(((_ai_order or {}).get('profile') or {}).get('class_tag', 'mediumTank'))
@@ -31552,26 +32248,25 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_fwd_ov = _dx_ov * _ux_trf + _dz_ov * _uz_trf
 										_lat_ov = _dx_ov * _uz_trf - _dz_ov * _ux_trf
 										_spd_ov = abs(float(_tb_ov.get('speed', 0.0) or 0.0))
-										if 0.4 <= _fwd_ov <= 24.0 and abs(_lat_ov) <= 4.8 and (_spd_ov < 2.8 or _waiting_for_traffic):
+										if 0.4 <= _fwd_ov <= 6.2 and abs(_lat_ov) <= 2.15 and (_spd_ov < 0.45 and (_waiting_for_traffic or _is_w_ov)):
 											_prev_b_side = getattr(m_veh, '_offh_bypass_side', 0.0)
 											_prev_b_until = float(getattr(m_veh, '_offh_bypass_until', 0.0) or 0.0)
 											if _prev_b_side in (-1.0, 1.0) and float(_ai_now) < _prev_b_until:
 												_ov_sign = _prev_b_side
 											else:
 												_ov_sign = -1.0 if _lat_ov >= 0.0 else 1.0
-											for _ov_ang in (0.48 * _ov_sign, -0.48 * _ov_sign, 0.78 * _ov_sign, -0.78 * _ov_sign, 1.05 * _ov_sign, -1.05 * _ov_sign):
+											for _ov_ang in (0.36 * _ov_sign, -0.36 * _ov_sign, 0.58 * _ov_sign, -0.58 * _ov_sign):
 												_cand_yw = target_yaw + _ov_ang
 												if _offh_ai_direction_clear(m_veh, _cand_yw, _ai_now, _ai_space_id):
 													target_yaw = _cand_yw
 													turn_dir = _ai_driver.steering_turn(target_yaw, m_veh.yaw, getattr(m_veh, '_veh_turn_velocity', 0.0))
 													m_veh._last_turn_cmd = float(turn_dir or 0.0)
 													m_veh._offh_bypass_side = 1.0 if _ov_ang >= 0.0 else -1.0
-													m_veh._offh_bypass_until = float(_ai_now) + 2.8
+													m_veh._offh_bypass_until = float(_ai_now) + 0.85
 													_waiting_for_traffic = False
 													throttle = max(throttle, 0.82)
 													_bypassed_ov = True
 													break
-											# If a dead tank wreck blocks a narrow street/bridge with no lateral bypass, push it aside ("убрать с дороги")!
 											if not _bypassed_ov and _is_w_ov and _own_mass_nb >= float(_tb_ov.get('mass', 25000.0) or 25000.0) * 0.65:
 												_waiting_for_traffic = False
 												throttle = 1.0
@@ -31580,13 +32275,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									m_veh._cached_traffic_res = (throttle, _waiting_for_traffic, _bypassed_ov, target_yaw)
 								else:
 									_c_trf = m_veh.__dict__.get('_cached_traffic_res')
-									if len(_c_trf) >= 4 and _c_trf[2]:
-										target_yaw = float(_c_trf[3])
-										turn_dir = _ai_driver.steering_turn(target_yaw, m_veh.yaw, getattr(m_veh, '_veh_turn_velocity', 0.0))
-										m_veh._last_turn_cmd = float(turn_dir or 0.0)
-										throttle = max(throttle, float(_c_trf[0]))
-										_waiting_for_traffic = False
-									else:
+									if _c_trf and not _c_trf[2]:
 										throttle = min(throttle, float(_c_trf[0]))
 										_waiting_for_traffic = bool(_c_trf[1])
 								if _waiting_for_traffic:
@@ -31697,15 +32386,27 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											m_veh._offh_fall_consec = int(getattr(m_veh, '_offh_fall_consec', 0) or 0) + 1
 										else:
 											m_veh._offh_fall_consec = 1 if _f_drop >= 5.0 else 0
-										if m_veh._offh_fall_consec >= 3 or float(m_veh.position.y) < -25.0:
-											m_veh.health = 0
-											m_veh._is_killed = True
-											LOG_NOTE('BOT_FALL_LOOP_KILL id=%s falls=%d y=%.1f' % (
-												eid, m_veh._offh_fall_consec, float(m_veh.position.y)))
+										_nav_floor_y = -25.0
+										try:
+											if _hoisted_navigator is not None and getattr(_hoisted_navigator, 'grid', None) is not None:
+												_nav_floor_y = float(_hoisted_navigator.grid.ground_height_3d(float(m_veh.position.x), float(m_veh.position.z), float(m_veh.position.y)))
+										except Exception:
+											pass
+										if m_veh._offh_fall_consec >= 2 or float(m_veh.position.y) < (_nav_floor_y - 4.5):
+											# Rescue bot onto verified 3D navgraph terrain height instead of letting it fall through an unstreamed far chunk!
+											_safe_f_pt = (float(m_veh.position.x), float(_nav_floor_y) + 0.18, float(m_veh.position.z))
 											try:
-												player.arena.onVehicleKilled(eid, -1, 2)
+												if _hoisted_navigator is not None and getattr(_hoisted_navigator, 'grid', None) is not None:
+													_sn_f = _hoisted_navigator.grid.snap_to_safe_baked_point(_safe_f_pt, 6)
+													if _sn_f is not None:
+														_safe_f_pt = (float(_sn_f[0]), float(_sn_f[1]) + 0.18, float(_sn_f[2]))
 											except Exception:
 												pass
+											m_veh.position = Math.Vector3(_safe_f_pt[0], _safe_f_pt[1], _safe_f_pt[2])
+											m_veh.pitch = 0.0
+											m_veh.roll = 0.0
+											m_veh._vert_vel = 0.0
+											m_veh._offh_fall_consec = 0
 							except Exception:
 								pass
 							# Bot fall damage: the native core meters peak-y while a bot is airborne
@@ -31801,7 +32502,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							try:
 								_sub_guidance = getattr(m_veh, '_subengine_guidance', None)
 								if _sub_guidance is not None and _battle_active and (getattr(m_veh, '_cached_water', -1.0) or -1.0) <= _OFFH_AI_WATER_AVOID_DEPTH:
-									if float(throttle) >= -0.02:
+									if float(throttle) >= -0.02 and _driver_mode != 'drive':
 										_sub_sb = float(_sub_guidance.get('steer_bias', 0.0) or 0.0)
 										_sub_tc = float(_sub_guidance.get('throttle_cap', 1.0) or 1.0)
 										if abs(_sub_sb) > 0.05:
@@ -31959,13 +32660,14 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								if (_b_now - _last_hz) >= (0.12 if _is_recovering else 0.20):
 									m_veh._last_hazard_chk_t = _b_now
 									_native_final_hazard = _offh_ai_baked_hazard_near((
-										m_veh.position.x, m_veh.position.y, m_veh.position.z), 1)
+										m_veh.position.x, m_veh.position.y, m_veh.position.z), 0)
 									_fast_w_chk = _offh_water_depth(m_veh.position.x, m_veh.position.y, m_veh.position.z)
 									_native_water = (_fast_w_chk if (_native_final_hazard is False and _fast_w_chk <= 0.45) else _offh_ai_pose_water_depth(m_veh))
+									_veh_tilt_bad = (abs(float(getattr(m_veh, 'pitch', 0.0) or 0.0)) > 0.50 or abs(float(getattr(m_veh, 'roll', 0.0) or 0.0)) > 0.52)
 									_native_now_safe = (
-										(_native_water <= 0.45) if _native_final_hazard is False else
+										(_native_water <= 0.45) if (_native_final_hazard is False or not _veh_tilt_bad) else
 										(_native_water <= 0.45 and _offh_ai_baked_pose_safe((m_veh.position.x,
-											m_veh.position.y, m_veh.position.z))))
+											m_veh.position.y, m_veh.position.z), 0)))
 									m_veh._cached_final_hazard = _native_final_hazard
 									m_veh._cached_water = _native_water
 									m_veh._cached_now_safe = _native_now_safe
@@ -32727,12 +33429,12 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											_dist_to_p = math.sqrt(_dx_p * _dx_p + _dz_p * _dz_p)
 											_alive_sp = (getattr(m_veh, 'health', 0) or 0) > 0 and bool(getattr(m_veh, 'isAlive', True))
 											_svchk = _alive_sp and (_ai_now < (getattr(m_veh, '_spot_until', 0.0) or 0.0))
-											if (not _svchk) and _alive_sp and _dist_to_p <= 220.0:
+											if (not _svchk) and _alive_sp and _dist_to_p <= 445.0:
 												_since_unsp = _ai_now - float(getattr(m_veh, '_spot_until', 0.0) or 0.0)
-												if 0.0 <= _since_unsp < 0.35:
+												if 0.0 <= _since_unsp < 0.85:
 													globals().setdefault('g_offh_spot_priority_ids', set()).add(int(eid))
 													_last_ev_t = float(getattr(m_veh, '_offh_spot_eval_time', -999.0) or -999.0)
-													if (_ai_now - _last_ev_t) > 0.12 and _since_unsp < 0.25:
+													if (_ai_now - _last_ev_t) > 0.08 and _since_unsp < 0.70:
 														_svchk = True
 											_draw_3d_chk = _svchk and (_dist_to_p <= _max_draw_dist)
 											try:
@@ -32849,7 +33551,14 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 													pass
 											else:
 												_offh_marker_fix_skip('vmk')
-									_svis = _ai_now < ((getattr(m_veh, '_spot_until', 0.0) or 0.0)) and (getattr(m_veh, 'health', 0) or 0) > 0
+									_raw_su = float(getattr(m_veh, '_spot_until', 0.0) or 0.0)
+									_alive_sv = (getattr(m_veh, 'health', 0) or 0) > 0 and bool(getattr(m_veh, 'isAlive', True))
+									_svis = _alive_sv and (_ai_now < _raw_su)
+									if (not _svis) and _alive_sv and getattr(m_veh, '_spot_visible', False):
+										_since_su = _ai_now - _raw_su
+										if 0.0 <= _since_su < 0.70 and (_ai_now - float(getattr(m_veh, '_offh_spot_eval_time', -999.0) or -999.0)) > 0.08:
+											globals().setdefault('g_offh_spot_priority_ids', set()).add(int(eid))
+											_svis = True
 									_max_draw_dist = float(getattr(_SCFG, 'get', lambda k, d: d)('max_draw_distance', 565.0) if _SCFG else 565.0)
 									_dx_p = m_veh.position.x - _view_pos[0]
 									_dz_p = m_veh.position.z - _view_pos[2]
@@ -32857,10 +33566,13 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_draw_3d = _svis and (_dist_to_p <= _max_draw_dist)
 									if _svis != getattr(m_veh, '_spot_visible', True):
 										m_veh._spot_visible = _svis
+										if not _svis:
+											m_veh._last_unspot_at = _ai_now
 										_is_enemy_spot = (getattr(m_veh, '_bot_team', 2) != _player_team)
-										if _svis and _is_enemy_spot:
+										_unspot_dur = _ai_now - float(getattr(m_veh, '_last_unspot_at', -999.0) or -999.0)
+										if _svis and _is_enemy_spot and _unspot_dur >= 2.5:
 											_last_spotted_snd = float(globals().get('g_offh_last_spot_snd_t', 0.0) or 0.0)
-											if _ai_now - _last_spotted_snd >= 0.85:
+											if _ai_now - _last_spotted_snd >= 1.15:
 												globals()['g_offh_last_spot_snd_t'] = _ai_now
 												_offh_notify_event('enemy_sighted_for_team')
 												LOG_NOTE('ENEMY_SPOTTED_SOUND (vanilla) played for vehicle %s' % eid)
@@ -33265,7 +33977,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									if _bp_want < _bp_min: _bp_want = _bp_min
 									elif _bp_want > _bp_max: _bp_want = _bp_max
 									_bp_vert_err = abs(_bp_unclamped - _bp_want) * max(1.0, float(_enemy_dist))
-									_bp_limited = (_bp_vert_err > 1.05) and (_enemy_dist > 28.0)
+									_bp_limited = ((_bp_vert_err > 1.05) and (_enemy_dist > 28.0)) or (abs(_bp_unclamped - _bp_want) > 0.14 and _enemy_dist < 14.5)
 									try:
 										m_veh._offh_gun_pitch_limited = bool(_bp_limited)
 									except Exception:
@@ -33572,12 +34284,11 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_sk_crew_level = getattr(m_veh, '_offh_crew_level', None)
 										if _sk_crew_level is not None:
 											_sk_crew_factor = _offh_crew_level_time_factor(_sk_crew_level)
-										m_veh._offh_skill = {
-											'tier': 'hard',
-											'aim_mult': max(0.5, min(2.5, 0.82 * random.uniform(0.88, 0.98) * _sk_crew_factor)),
-											'reload_mult': max(0.75, min(1.6, 0.92 * random.uniform(0.92, 0.98) * _sk_crew_factor)),
-										}
-										m_veh._bot_difficulty = 'hard'
+										from gui.mods.offhangar import match_options as _mo_sk
+										m_veh._offh_skill = _mo_sk.skill_roll(
+											str(getattr(_td, '_offh_tier', None) or 'hard').lower(),
+											random.random(), random.random(), _sk_crew_factor)
+										m_veh._bot_difficulty = m_veh._offh_skill['tier']
 									except Exception:
 										m_veh._offh_skill = {'tier': 'hard', 'aim_mult': 0.80, 'reload_mult': 0.90}
 										m_veh._bot_difficulty = 'hard'
@@ -36655,7 +37366,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					if _sd <= 0:
 						continue
 					_hit_any += 1
-					# A player HE burst may catch a LAN human without directly
+					# A player HE burst may catch a player without directly
 					# striking that tank. Reuse the same server-owned HP report as
 					# a direct hit, and do not mutate a private copy of remote HP.
 					if getattr(_sm, '_network_remote', False) and attacker_id == _pvid_s:
@@ -36666,7 +37377,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								int(_sd), 2,
 								getattr(_pl, '_offhangar_network_last_shell_index', 0),
 								burst_pos)
-							LOG_DEBUG('LAN HE splash reported: target=%s damage=%s' % (
+							LOG_DEBUG('Offline HE splash reported: target=%s damage=%s' % (
 								getattr(_sm, '_network_server_id', None), int(_sd)))
 						except Exception:
 							LOG_CURRENT_EXCEPTION()
@@ -37351,7 +38062,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						if int(dmg) > 0:
 							LOG_DEBUG('MODULE TEST: bot shell dealt %d hull damage, suppressed' % int(dmg))
 					else:
-						# LAN HP is server-owned.  The authority renders this impact
+						# Offline HP is server-owned.  The authority renders this impact
 						# immediately, then waits for the canonical event instead of
 						# privately subtracting HP that other clients cannot observe.
 						_network_damage_deferred = False
@@ -37366,7 +38077,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								bool(getattr(
 									player_mock, '_offh_last_strike_critical', False)))
 							if _network_damage_deferred:
-								LOG_DEBUG('LAN bot-human hit reported: bot=%s target=%s damage=%s' % (
+								LOG_DEBUG('Offline bot-human hit reported: bot=%s target=%s damage=%s' % (
 									getattr(_attacker, '_network_bot_id', None),
 									getattr(player, '_offhangar_network_id', None), int(dmg)))
 						except Exception:
@@ -37489,7 +38200,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										getattr(hit_veh, '_network_server_id', None),
 										_fire_seq,
 										_dmg, 2, _hit_world)
-									LOG_DEBUG('LAN bot-human hit reported: bot=%s target=%s damage=%s' % (
+									LOG_DEBUG('Offline bot-human hit reported: bot=%s target=%s damage=%s' % (
 										getattr(_attacker, '_network_bot_id', None),
 										getattr(hit_veh, '_network_server_id', None), _dmg))
 								except Exception:
@@ -37778,7 +38489,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					dmg = 0
 					_offh_penetrated = None
 
-				# LAN human tanks are server-authoritative. The local collision pass above
+				# player tanks are server-authoritative. The local collision pass above
 				# supplies the exact map collision, armor result and impact point. Report that
 				# verdict to the server, which owns shared HP and relays it to every client.
 				if getattr(enemy_mock, '_network_remote', False):
@@ -37788,7 +38499,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						send_local_hit(player, getattr(enemy_mock, '_network_server_id', None),
 							_network_shot_seq, max(0, int(dmg or 0)), _hit_res,
 							_sidx, _network_hit_pos)
-						LOG_DEBUG('LAN human hit reported: target=%s seq=%s damage=%s result=%s' % (
+						LOG_DEBUG('Offline human hit reported: target=%s seq=%s damage=%s result=%s' % (
 							getattr(enemy_mock, '_network_server_id', None), _network_shot_seq,
 							max(0, int(dmg or 0)), _hit_res))
 					except Exception:
@@ -37801,7 +38512,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						send_local_bot_hit(player, getattr(enemy_mock, '_network_bot_id', None),
 							_network_shot_seq, max(0, int(dmg or 0)), _hit_res,
 							_network_hit_pos)
-						LOG_DEBUG('LAN bot hit reported: target=%s seq=%s damage=%s result=%s' % (
+						LOG_DEBUG('Offline bot hit reported: target=%s seq=%s damage=%s result=%s' % (
 							getattr(enemy_mock, '_network_bot_id', None), _network_shot_seq,
 							max(0, int(dmg or 0)), _hit_res))
 					except Exception:
@@ -38016,12 +38727,15 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					# --- RELOAD LOGIC ---
 					if not _gun_state['initialized']: return
 					if _gun_state['reloadTime'] > 0: return
-					idx = _gun_state.get('shot_index', 0)
+					idx = int(_gun_state.get('shot_index', 0) or 0)
 					ammo_key = 'ammo_%d' % idx
-					if _gun_state.get(ammo_key, 1) <= 0: return
+					if int(_gun_state.get(ammo_key, 0) or 0) <= 0: return
+					if int(_gun_state.get('clip', 0) or 0) <= 0:
+						_gun_state['clip'] = 0
+						return
 
-					_gun_state[ammo_key] -= 1
-					_gun_state['clip'] -= 1
+					_gun_state[ammo_key] = max(0, int(_gun_state.get(ammo_key, 0) or 0) - 1)
+					_gun_state['clip'] = max(0, int(_gun_state.get('clip', 1) or 1) - 1)
 					import math
 					# Save the PRE-SHOT aimed dispersion BEFORE adding after_shot recoil bloom!
 					_pre_shot_disp = float(_gun_state.get('dispersion', _gun_state.get('base_dispersion', 0.02)) or 0.02)
@@ -38108,12 +38822,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							except Exception as e: LOG_DEBUG('setCoolDownTime reset error:', str(e))
 							try: panel.setCoolDownTime(shot_idx, _gun_state['reloadTime'])
 							except Exception as e: LOG_DEBUG('setCoolDownTime error:', str(e))
+						_offh_sync_player_reloading(g_offline_aih, _gun_state['reloadTime'], reset_first=True)
 						aim = getattr(g_offline_aih, 'aim', None)
 						if aim:
-							try: aim.setReloading(0.0, None)
-							except: pass
-							try: aim.setReloading(_gun_state['reloadTime'], None)
-							except Exception as e: LOG_DEBUG('setReloading error:', str(e))
 							shot_idx = _gun_state.get('shot_index', 0)
 							aim.setAmmoStock(_gun_state['ammo_%d' % shot_idx], _gun_state['clip'], False)
 					except Exception as e:
@@ -38152,12 +38863,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									except Exception: pass
 									try: _pnl.setCoolDownTime(_q_idx, _gun_state['reloadTime'])
 									except Exception: pass
+								_offh_sync_player_reloading(g_offline_aih, _gun_state['reloadTime'], reset_first=True)
 								_aim = getattr(g_offline_aih, 'aim', None)
 								if _aim:
-									try: _aim.setReloading(0.0, None)
-									except Exception: pass
-									try: _aim.setReloading(_gun_state['reloadTime'], None)
-									except Exception: pass
 									_aim.setAmmoStock(_gun_state.get('ammo_%d' % _q_idx, 0), 0, False)
 							except Exception:
 								pass
@@ -38205,12 +38913,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										except Exception: pass
 										try: _pnl.setCoolDownTime(_next, _gun_state['reloadTime'])
 										except Exception: pass
+									_offh_sync_player_reloading(g_offline_aih, _gun_state['reloadTime'], reset_first=True)
 									_aim = getattr(g_offline_aih, 'aim', None)
 									if _aim:
-										try: _aim.setReloading(0.0, None)
-										except: pass
-										try: _aim.setReloading(_gun_state['reloadTime'], None)
-										except Exception: pass
 										_aim.setAmmoStock(_gun_state['ammo_%d' % _next], 0, False)
 								except Exception as _ase:
 									LOG_DEBUG('Auto shell switch UI error:', str(_ase))
@@ -38860,8 +39565,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								return True
 				except Exception as _chat_cmd_err:
 					LOG_DEBUG('Chat shortcut handle error:', str(_chat_cmd_err))
-				# TRAINER / DEBUG HOTKEYS PLACEHOLDER (F7)
-				# Reserved for future trainer features (godmode, heal, repair, etc.)
+				# TRAINER hotkey F7 (config trainer_mode); the other tools are chat commands
 				if event.isKeyDown() and event.key == getattr(Keys, 'KEY_F7', -1):
 					_trainer_on = False
 					try:
@@ -38870,8 +39574,12 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					except Exception:
 						_trainer_on = False
 					if _trainer_on:
-						# Trainer placeholder: functionality to be added in future updates
-						pass
+						# F7 = the /heal chat command (hit points back to full, fire out)
+						try:
+							_offh_run_chat_command(BigWorld.player(), '/heal', [])
+						except Exception as _f7_err:
+							LOG_NOTE('TRAINER F7 heal failed: %r' % (_f7_err,))
+						return True
 
 				# In-game settings menu (F11) removed per user request
 
@@ -38906,9 +39614,13 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								return True
 						except Exception:
 							pass
+					if _offh_handle_battle_utility_key(event.isKeyDown(), event.key):
+						return True
 					if event.key != Keys.KEY_K:
 						return False
 
+				if _offh_handle_battle_utility_key(event.isKeyDown(), event.key):
+					return True
 				_record_manual_movement_key(event)
 				if _handle_hull_lock_key(event):
 					return True
@@ -39003,11 +39715,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								try: panel.setCoolDownTime(_target_idx, _full_rld_sw)
 								except Exception: pass
 							try:
+								_offh_sync_player_reloading(g_offline_aih, _full_rld_sw, reset_first=True)
 								aim = getattr(g_offline_aih, 'aim', None)
 								if aim:
-									try: aim.setReloading(0.0, None)
-									except Exception: pass
-									aim.setReloading(_full_rld_sw, None)
 									aim.setAmmoStock(_gun_state.get('ammo_%d' % _target_idx, 0), 0, False)
 							except Exception:
 								pass
@@ -39015,7 +39725,16 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						if event.key == _reload_clip_key:
 							_t_idx = _next_shot_idx if (_gun_state.get('ammo_%d' % _next_shot_idx, 0) or 0) > 0 else _cur_shot_idx
 							_max_c = min(int(_gun_state.get('clip_size', 1) or 1), int(_gun_state.get('ammo_%d' % _t_idx, 0) or 0))
-							if _t_idx != _cur_shot_idx or (int(_gun_state.get('clip_size', 1) or 1) > 1 and int(_gun_state.get('clip', 0) or 0) < _max_c):
+							if _t_idx == _cur_shot_idx and float(_gun_state.get('reloadTime', 0.0) or 0.0) > 0.0 and int(_gun_state.get('clip', 0) or 0) <= 0:
+								# Already reloading the current slot's drum: do not reset the timer, just ensure UI cooldown is synced!
+								try:
+									if panel:
+										panel.setCoolDownTime(_t_idx, _gun_state['reloadTime'])
+									_offh_sync_player_reloading(g_offline_aih, _gun_state['reloadTime'], reset_first=False)
+								except Exception:
+									pass
+								return True
+							if (_t_idx != _cur_shot_idx or (int(_gun_state.get('clip', 0) or 0) < _max_c)) and _max_c > 0:
 								_offh_start_full_reload_to(_t_idx, _cur_shot_idx)
 								LOG_NOTE('AMMO_CLIP_RELOAD: forced full reload to slot %d (%.2fs)' % (_t_idx, _full_rld_sw))
 							return True
@@ -39219,7 +39938,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										td_type = getattr(td, 'type', None)
 										bot_cd = getattr(td_type, 'compactDescr', 0)
 
-										players_dict[bot_dbid] = {'name': bot_name, 'clanDBID': 0, 'clanAbbrev': '', 'prebattleID': int(vinfo.get('prebattleID', 0) or 0), 'team': bot_team, 'igrType': 0}
+										players_dict[bot_dbid] = {'name': bot_name, 'clanDBID': 0, 'clanAbbrev': _offh_bot_clan_tag(bot_name), 'prebattleID': int(vinfo.get('prebattleID', 0) or 0), 'team': bot_team, 'igrType': 0}
 
 										is_killed = not vinfo.get('isAlive', True)
 										bot_hp = getattr(td, 'maxHealth', 1000)
@@ -39438,6 +40157,19 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											_offh_apply_bot_loadout(td)
 										except Exception:
 											pass
+									_boss_hp_f = getattr(player, '_forced_spawn_hp_factor', None)
+									if _boss_hp_f and float(_boss_hp_f) > 1.0:
+										# Preset boss: a private descriptor, so only this one tank reports
+										# the raised HP to its marker, the panels and the results.
+										try:
+											_boss_td = vehicles.VehicleDescr(typeName=chosen)
+											_offh_apply_bot_loadout(_boss_td, forced_tier=getattr(td, '_offh_tier', None))
+											_boss_td.maxHealth = int(_boss_td.maxHealth * float(_boss_hp_f))
+											td = _boss_td
+											LOG_NOTE('MATCH_OPTIONS boss %s maxHealth=%d (x%.1f)' % (
+												chosen, td.maxHealth, float(_boss_hp_f)))
+										except Exception as _boss_err:
+											LOG_NOTE('MATCH_OPTIONS boss descriptor failed, normal HP kept: %s' % str(_boss_err))
 									bot_name = ('Ally ' if bot_team == (getattr(player, '_offhangar_team', 1) or 1) else 'Enemy ') + chosen.split(':')[-1] + ' ' + str(_spawn_count[0])
 							except Exception as e:
 								import traceback
@@ -39511,7 +40243,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 											_spawn_completed_at = time.time()
 											try:
 												from gui.mods.offhangar.logging import LOG_NOTE as _SPAWN_NOTE
-												_SPAWN_NOTE('LAN bot lineup ready: bots=%d elapsed_ms=%d' % (
+												_SPAWN_NOTE('Offline bot lineup ready: bots=%d elapsed_ms=%d' % (
 													player._offh_auto_spawn_completed,
 													int((_spawn_completed_at - float(getattr(player,
 														'_offh_spawn_batch_started_at', _spawn_completed_at))) * 1000.0)))
@@ -39529,7 +40261,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 													pass
 												try:
 													from gui.mods.offhangar.logging import LOG_NOTE as _SETTLE_NOTE
-													_SETTLE_NOTE('LAN bot lineup next-frame delay: %dms' % int(
+													_SETTLE_NOTE('Offline bot lineup next-frame delay: %dms' % int(
 														(time.time() - _spawn_completed_at) * 1000.0))
 												except Exception:
 													pass
@@ -39613,7 +40345,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								'isAvatarReady': bool(_pre_v_entry.get('isAvatarReady', False)) if getattr(getattr(player, 'arena', None), 'period', 3) < 2 else True,
 								'isTeamKiller': False,
 								'accountDBID': 10000000 + int(e_id),
-								'clanAbbrev': '',
+								'clanAbbrev': _offh_bot_clan_tag(bot_display_name),
 								'clanDBID': 0,
 								'prebattleID': _bot_pbid,
 								'isPrebattleCreator': _bot_pb_creator,
@@ -40150,13 +40882,13 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									update_remote_spotting(player, e_mock, True)
 									e_mock._network_spot_initialized = True
 									from gui.mods.offhangar.logging import LOG_NOTE as _REMOTE_NOTE
-									_REMOTE_NOTE('LAN remote human ready server_id=%s entity_id=%s team=%s vehicle=%s visible=%s' % (
+									_REMOTE_NOTE('Offline remote human ready server_id=%s entity_id=%s team=%s vehicle=%s visible=%s' % (
 										str(_network_server_id), str(e_id), str(bot_team),
 										str(getattr(getattr(td, 'type', None), 'name', '?')),
 										str(bool(getattr(e_mock, '_spot_visible', False)))))
 								except Exception as _remote_ready_error:
 									from gui.mods.offhangar.logging import LOG_ERROR as _REMOTE_ERROR
-									_REMOTE_ERROR('LAN remote human registration failed: %s' % str(
+									_REMOTE_ERROR('Offline remote human registration failed: %s' % str(
 										_remote_ready_error))
 							_network_spawn_complete()
 							try:
@@ -40566,6 +41298,26 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					if _n_per_team <= 0:
 						LOG_NOTE('AUTO-SPAWN skipped: bots_per_team=%d (check offhangar_user/config.json)' % _n_per_team)
 						return
+					# Issue #3 match options: vehicles per side (player included on his own
+					# side) and an optional battle preset with fixed line-ups. Offline only -
+					# a LAN line-up belongs to the match authority.
+					_mo_size = {1: _n_per_team, 2: _n_per_team}
+					_mo_preset = None
+					_mo_boss_slots = {}  # (team, slot) -> HP factor of a preset boss
+					try:
+						if not _network_mode_enabled():
+							from gui.mods.offhangar import match_options as _mo_sp
+							_mo_own_team = getattr(_pl, '_offhangar_team', 1) or 1
+							_mo_a, _mo_e = _mo_sp.team_sizes(_CFG, _n_per_team)
+							_mo_size = {1: _mo_e, 2: _mo_e}
+							_mo_size[_mo_own_team] = _mo_a
+							_mo_preset = _offh_match_preset()
+							if _mo_preset is not None or (_mo_a, _mo_e) != (_n_per_team, _n_per_team):
+								LOG_NOTE('MATCH_OPTIONS allies=%d enemies=%d preset=%s' % (
+									_mo_a, _mo_e, (_mo_preset or {}).get('id') or '-'))
+					except Exception:
+						_mo_size = {1: _n_per_team, 2: _n_per_team}
+						_mo_preset = None
 					# Replicas can be called before the authority has published the shared
 					# lineup. Retry cheaply instead of rebuilding a throw-away local match.
 					try:
@@ -40751,7 +41503,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						_match_tiers = tuple(sorted(set(_match_tiers)))
 						# Pass full candidate list so dedicated Scout MM (e.g. T-50-2 -> Tiers 6-9) has HT/MT/TD/SPG candidates!
 						_match_pool = list(_all_match_candidates or _band_candidates)
-						# A LAN player outside the authority's normal three-tier band is
+						# A player outside the authority's normal three-tier band is
 						# still a legal selected vehicle. Make that profile available as a
 						# compensating bot on the opposite team rather than hiding the skew.
 						for _profiles in _human_profiles.values():
@@ -40769,7 +41521,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							_team_rng = _match_random.Random(_shared_battle_mm_seed + _match_team * 7919)
 							_team_rng._offh_shared_battle_seed = _shared_battle_mm_seed
 							_team_template = build_match_template(
-								_match_pool, _n_per_team, _player_profile, _match_tiers,
+								_match_pool, _mo_size.get(_match_team, _n_per_team), _player_profile, _match_tiers,
 								_team_rng, _team_requirements)
 							_balanced_bot_templates[_match_team] = remaining_match_template(
 								_team_template, _team_requirements)
@@ -40777,7 +41529,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								(int(_entry.get('level', 0) or 0), vehicle_match_class(_entry))
 								for _entry in _team_template]
 							if not _team_requirements:
-								_balanced_bot_templates[_match_team] = _team_template[:_n_per_team]
+								_balanced_bot_templates[_match_team] = _team_template[:_mo_size.get(_match_team, _n_per_team)]
 						_all_bt_lvls = [int(_player_profile.get('level', 1) or 1)] + [int(_v) for _v in _match_tiers]
 						for _s_list in _team_template_summaries.values():
 							for _s_lvl, _s_cls in _s_list:
@@ -40822,7 +41574,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						if not _pts:
 							LOG_DEBUG('AUTO-SPAWN: no spawn points for team', _t)
 							continue
-						# Reserve every LAN human slot before filling the remaining line-up
+						# Reserve every player slot before filling the remaining line-up
 						# with local bots. Without this, player 3/4 shared slot 1 with a bot.
 						_reserved_slots = set()
 						try:
@@ -40878,7 +41630,15 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 													pass
 								except Exception:
 									pass
-						_count = max(0, _n_per_team - len(_reserved_slots))
+						_count = max(0, _mo_size.get(_t, _n_per_team) - len(_reserved_slots))
+						# Preset line-up of this side: a list (an empty one too) fixes the bots,
+						# None keeps the matchmaker.
+						_mo_forced = None
+						_mo_boss_i, _mo_boss_f = -1, 1.0
+						if _mo_preset is not None:
+							_mo_forced = _mo_preset.get('allies' if _t == _p_team else 'enemies')
+							if _mo_forced is not None:
+								_count = min(len(_mo_forced), max(0, 15 - len(_reserved_slots)))
 						_bot_slots = []
 						_next_slot = 0
 						while len(_bot_slots) < _count:
@@ -40916,7 +41676,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							_picked = list(_balanced_bot_templates.get(_t, ()) or ())
 							if len(_picked) != _count and _cand:
 								_pool = _cand
-								# One artillery slot per team, including LAN humans. AT-SPG is
+								# One artillery slot per team, including players. AT-SPG is
 								# an exact, separate tank-destroyer tag and does not consume it.
 								_human_spgs = 0
 								_human_team_seen = False
@@ -40957,11 +41717,50 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						except Exception:
 							import traceback
 							LOG_DEBUG('AUTO-SPAWN vehicle pick failed:', traceback.format_exc())
+						if _mo_forced is not None:
+							# Preset names are matched case-insensitively against the client's own
+							# vehicle list; an unknown name is dropped instead of breaking the spawn.
+							try:
+								from items import vehicles as _mo_vehs
+								import nations as _mo_nats
+								from gui.mods.offhangar import match_options as _mo_pk
+								_mo_by_name = {}
+								for _mo_nat in _mo_nats.AVAILABLE_NAMES:
+									for _mo_v in _mo_vehs.g_list.getList(_mo_nats.INDICES[_mo_nat]).itervalues():
+										_mo_by_name[str(_mo_v['name']).lower()] = _mo_v
+								_mo_picked = []
+								_mo_bi, _mo_bf = -1, 1.0
+								for _mo_i, _mo_n in enumerate(_mo_forced):
+									_mo_v = _mo_by_name.get(str(_mo_n).lower())
+									if _mo_v is None:
+										LOG_NOTE('MATCH_OPTIONS preset vehicle unknown, dropped: %s' % str(_mo_n))
+										continue
+									if len(_mo_picked) >= _count:
+										break
+									_mo_f = _mo_pk.boss_hp_factor(
+										_mo_preset, 'allies' if _t == _p_team else 'enemies', _mo_i)
+									if _mo_f > 1.0:
+										_mo_bi, _mo_bf = len(_mo_picked), _mo_f
+									_mo_picked.append(_mo_v)
+								if _mo_forced and not _mo_picked:
+									raise ValueError('no vehicle of this preset side exists in the client')
+								_picked = _mo_picked
+								_mo_boss_i, _mo_boss_f = _mo_bi, _mo_bf
+								_veh_names = [_mo_v['name'] for _mo_v in _picked]
+								_veh_is_spg = [('SPG' in _mo_v['tags'] and 'AT-SPG' not in _mo_v['tags'])
+									for _mo_v in _picked]
+								_count = len(_picked)
+								_bot_slots = _bot_slots[:_count]
+							except Exception:
+								import traceback
+								LOG_NOTE('MATCH_OPTIONS preset line-up failed, matchmaker line-up kept: %s' % traceback.format_exc())
+								_mo_forced = None
+								_mo_boss_i, _mo_boss_f = -1, 1.0
 						# CBT Veteran / Hall-of-Fame Ace Bots: if a veteran's favorite tank matches this battle's tier window,
 						# spawn them in their signature vehicle with their exact nickname and class-matched tags!
 						_vet_slot_override = {}
 						try:
-							if not _network_mode_enabled():
+							if not _network_mode_enabled() and _mo_forced is None:
 								import random as _vet_rnd
 								from items import vehicles as _vet_vh
 								import nations as _vet_nats
@@ -41294,6 +42093,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_b_nick_chosen = _v_item['vet_nick'] or _bot_name(_t, _s_id)
 								_pre_routes_map[(int(_t), _s_id)] = _p_item.get('route_id')
 								_echelon_rows_map[(int(_t), _s_id)] = int(_p_item.get('row', 0))
+								if _mo_boss_f > 1.0 and _v_item.get('orig_i') == _mo_boss_i:
+									_mo_boss_slots[(int(_t), _s_id)] = _mo_boss_f
 								_jobs.append((_t, _s_id, _bid, _sx, _sy, _sz, _yw, _vn, _b_nick_chosen))
 						else:
 							for _i in range(_count):
@@ -41303,6 +42104,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_identity = _bot_identity_by_slot.get((_t, _bot_slots[_i]), {})
 								_bid = _identity.get('id')
 								_b_nick_chosen = _vet_slot_override.get(_i) or _bot_name(_t, _bot_slots[_i])
+								if _mo_boss_f > 1.0 and _i == _mo_boss_i:
+									_mo_boss_slots[(int(_t), int(_bot_slots[_i]))] = _mo_boss_f
 								_jobs.append((_t, _bot_slots[_i], _bid, _sx, _sy, _sz, _yw, _vn, _b_nick_chosen))
 
 					# The elected client chooses the exact lineup once. Every other client
@@ -41321,7 +42124,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								if _jtd is None:
 									_jtd = _manifest_vehicles.VehicleDescr(typeName=_jvn)
 									_manifest_descriptors[_jvn] = _jtd
-									# v4.43: this LAN-authority manifest descriptor is the one that
+									# v4.43: this offline-authority manifest descriptor is the one that
 									# ends up cached into _pl._offh_vehicle_descriptors below and
 									# reused by the lineup builder further down (it will see
 									# _lineup_td is not None and skip its own construction) - roll
@@ -41338,7 +42141,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_pl, '_offhangar_network_bot_manifest_pending', None)
 								if (isinstance(_pending_manifest, dict) and
 										_pending_manifest.get('state') == 'rejected'):
-									LOG_ERROR('LAN canonical bot manifest rejected; '
+									LOG_ERROR('Offline canonical bot manifest rejected; '
 										'spawn remains fail-closed')
 									return
 								_offh_battle_callback(0.25, _auto_spawn_teams)
@@ -41373,7 +42176,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									str(_entry.get('vehicle')), str(_entry.get('name'))))
 					except Exception:
 						import traceback
-						LOG_DEBUG('LAN bot manifest setup failed:', traceback.format_exc())
+						LOG_DEBUG('Offline bot manifest setup failed:', traceback.format_exc())
 
 					# Parse the exact shared lineup and acquire collision resources first. Visual
 					# loading is two-stage below: one deduplicated dependency warm-up, followed by
@@ -41392,9 +42195,13 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						from items import vehicles as _lineup_vehicles
 						_lineup_started = time.time()
 						_lineup_descriptors = getattr(_pl, '_offh_vehicle_descriptors', None) or {}
+						_loaded_ht_names = getattr(_pl, '_offh_loaded_ht_names', None)
+						if not isinstance(_loaded_ht_names, set):
+							_loaded_ht_names = set()
+							_pl._offh_loaded_ht_names = _loaded_ht_names
 						_hit_tester_count = 0
 						# Bot vehicle names ONLY - the human-roster names appended below are
-						# real players (LAN), never bots, and must never get a rolled tier
+						# real players, never bots, and must never get a rolled tier
 						# or bot equipment/camo.
 						_lineup_bot_names = set(str(_lineup_job[7]) for _lineup_job in _jobs if _lineup_job[7])
 						_lineup_vehicle_names = [_lineup_job[7] for _lineup_job in _jobs]
@@ -41418,7 +42225,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							if _vet_info_lj is not None:
 								_lj_tier = str(_vet_info_lj.get('forced_skill') or 'hard').lower()
 							else:
-								_lj_tier = _offh_roll_bot_tier(_lj_lvl)
+								_lj_tier = _offh_bot_tier_for_team(_lj_team, _p_team)
 							_team_tier_counts.setdefault(int(_lj_team or 1), {'easy': 0, 'medium': 0, 'hard': 0})[_lj_tier] = _team_tier_counts.get(int(_lj_team or 1), {}).get(_lj_tier, 0) + 1
 							_td_key = (_lj_vn, _lj_tier)
 							_lineup_td = _lineup_descriptors.get(_td_key)
@@ -41431,10 +42238,12 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_lineup_descriptors[_td_key] = _lineup_td
 								if _lj_vn not in _lineup_descriptors or _lj_tier == 'hard':
 									_lineup_descriptors[_lj_vn] = _lineup_td
-								_hit_tester_count += _offh_load_hit_testers(_lineup_td)
-								for _lineup_path in _offh_vehicle_model_paths(_lineup_td):
-									if _lineup_path not in _lineup_model_paths:
-										_lineup_model_paths.append(_lineup_path)
+								if _lj_vn not in _loaded_ht_names:
+									_loaded_ht_names.add(_lj_vn)
+									_hit_tester_count += _offh_load_hit_testers(_lineup_td)
+									for _lineup_path in _offh_vehicle_model_paths(_lineup_td):
+										if _lineup_path not in _lineup_model_paths:
+											_lineup_model_paths.append(_lineup_path)
 							_bot_td_by_id[(int(_lj_team), int(_lj_slot))] = _lineup_td
 							if _lj_bid is not None:
 								_bot_td_by_id[int(_lj_bid)] = _lineup_td
@@ -41451,12 +42260,12 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						_pl._offh_bot_descriptors_by_id = _bot_td_by_id
 						pass
 						from gui.mods.offhangar.logging import LOG_NOTE as _LINEUP_NOTE
-						_LINEUP_NOTE('LAN lineup prepared: bots=%d unique_types=%d hit_testers=%d elapsed_ms=%d' % (
+						_LINEUP_NOTE('Offline lineup prepared: bots=%d unique_types=%d hit_testers=%d elapsed_ms=%d' % (
 							len(_jobs), len(_lineup_descriptors), _hit_tester_count,
 							int((time.time() - _lineup_started) * 1000.0)))
 					except Exception:
 						import traceback
-						LOG_DEBUG('LAN lineup preparation failed:', traceback.format_exc())
+						LOG_DEBUG('Offline lineup preparation failed:', traceback.format_exc())
 
 					# Interleave the teams so both sides build up evenly
 					_t1 = [_j for _j in _jobs if _j[0] == 1]
@@ -41542,7 +42351,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										'isAvatarReady': False,
 										'isTeamKiller': False,
 										'accountDBID': 10000000 + int(_pre_vid),
-										'clanAbbrev': '',
+										'clanAbbrev': _offh_bot_clan_tag(str(_pj_nm)),
 										'clanDBID': 0,
 										'prebattleID': _this_pbid,
 										'isPrebattleCreator': (_pre_vid in _pb_creator_set),
@@ -41690,7 +42499,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							try:
 								from gui.mods.offhangar.logging import LOG_NOTE as _FETCH_READY_NOTE
 								_FETCH_READY_NOTE(
-									'LAN lineup model fetch ready: bots=%d failed=%d elapsed_ms=%d' % (
+									'Offline lineup model fetch ready: bots=%d failed=%d elapsed_ms=%d' % (
 									len(getattr(_pl, '_offh_lineup_model_refs', {}) or {}),
 									len(getattr(_pl, '_offh_lineup_model_failed', {}) or {}),
 									int((time.time() - _lineup_fetch_started[0]) * 1000.0)))
@@ -41711,7 +42520,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						def _submit_next_batch():
 							if globals().get('g_offh_battle_gen', 0) != _offh_my_gen[0]:
 								return
-							_end_i = min(len(_jobs), _job_idx[0] + 6)
+							_end_i = min(len(_jobs), _job_idx[0] + 15)
 							while _job_idx[0] < _end_i:
 								_fetch_job = _jobs[_job_idx[0]]
 								_job_idx[0] += 1
@@ -41728,7 +42537,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_pl._offh_lineup_model_failed[_fetch_key] = [str(_fetch_error)]
 									_pending.pop(_fetch_key, None)
 							if _job_idx[0] < len(_jobs):
-								_offh_battle_callback(0.05, _submit_next_batch)
+								_offh_battle_callback(0.0, _submit_next_batch)
 							else:
 								if not _pending:
 									_pl._offh_lineup_prefetch_ready = True
@@ -41736,7 +42545,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								try:
 									from gui.mods.offhangar.logging import LOG_NOTE as _FETCH_SUBMIT_NOTE
 									_FETCH_SUBMIT_NOTE(
-										'LAN lineup native fetch submitted: bots=%d components=%d elapsed_ms=%d' % (
+										'Offline lineup native fetch submitted: bots=%d components=%d elapsed_ms=%d' % (
 										_submitted[0], _submitted[0] * 4,
 										int((time.time() - _lineup_fetch_started[0]) * 1000.0)))
 								except Exception:
@@ -41750,38 +42559,18 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						_pl._offh_lineup_prefetch_refs = None
 						try:
 							from gui.mods.offhangar.logging import LOG_NOTE as _WARM_NOTE
-							_WARM_NOTE('LAN lineup dependencies warm: models=%d elapsed_ms=%d' % (
+							_WARM_NOTE('Offline lineup dependencies warm: models=%d elapsed_ms=%d' % (
 								len(_lineup_model_paths), int((time.time() - float(
 									getattr(_pl, '_offh_lineup_prefetch_started_at', time.time()))) * 1000.0)))
 						except Exception:
 							pass
 						_start_lineup_model_fetches()
 
-					_warm_wait_t0 = [time.time()]
-					def _begin_warmup_when_space_loaded():
-						if globals().get('g_offh_battle_gen', 0) != _offh_my_gen[0]:
-							return
-						_sp_prog = 1.0
-						try:
-							_sp_prog = float(BigWorld.spaceLoadStatus() or 0.0)
-						except Exception:
-							_sp_prog = 1.0
-						_ar_per = getattr(getattr(_pl, 'arena', None), 'period', 1)
-						if _sp_prog < 0.85 and _ar_per < 2 and (time.time() - _warm_wait_t0[0]) < 12.0:
-							_offh_battle_callback(0.20, _begin_warmup_when_space_loaded)
-							return
-						_pl._offh_lineup_prefetch_started_at = time.time()
-						try:
-							if _lineup_model_paths:
-								BigWorld.loadResourceListBG(
-									tuple(_lineup_model_paths), _lineup_dependencies_ready)
-							else:
-								_start_lineup_model_fetches()
-						except Exception as _warm_error:
-							LOG_DEBUG('LAN lineup dependency warm-up failed:', str(_warm_error))
-							_start_lineup_model_fetches()
-
-					_begin_warmup_when_space_loaded()
+					_pl._offh_lineup_prefetch_started_at = time.time()
+					# Parallel asynchronous prefetch: Start streaming bot models immediately
+					# in background threads while map space geometry is loading, eliminating
+					# the 6-12s sequential stall and loading screen freeze!
+					_start_lineup_model_fetches()
 
 					def _poll_spawn_streaming_activation():
 						if globals().get('g_offh_battle_gen', 0) != _offh_my_gen[0]:
@@ -41998,11 +42787,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_p2._offh_chunk_wait_counts = _cw_map
 									_cw_key = (int(_t), int(_slot))
 									_cw_n = int(_cw_map.get(_cw_key, 0) or 0)
-									if _cw_n < 28:
+									_max_cw = 2 if (_y is not None) else 10
+									if _cw_n < _max_cw:
 										_cw_map[_cw_key] = _cw_n + 1
-										if _cw_n == 0:
-											LOG_NOTE('SPAWN_CHUNK_WAIT team=%s slot=%s pos=(%.1f, %.1f) waiting for C++ chunk octree' % (str(_t), str(_slot), float(_x), float(_z)))
-										_offh_battle_callback(0.15, lambda _rem_w=_rest: _spawn_next(_rem_w))
+										_offh_battle_callback(0.04, lambda _rem_w=_rest: _spawn_next(_rem_w))
 										return
 							_gy = None
 							if _y is not None:
@@ -42067,6 +42855,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							_p2._forced_spawn_name = _bn
 							_p2._forced_spawn_bot_id = _bid
 							_p2._forced_spawn_bot_slot = _slot
+							_p2._forced_spawn_hp_factor = _mo_boss_slots.get((int(_t), int(_slot)))
 							_p2._offh_forced_model_refs = (getattr(
 								_p2, '_offh_lineup_model_refs', {}) or {}).pop(
 								(int(_t), int(_slot), _bid), None)
@@ -42080,6 +42869,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_p2._forced_spawn_name = None
 								_p2._forced_spawn_bot_id = None
 								_p2._forced_spawn_bot_slot = None
+								_p2._forced_spawn_hp_factor = None
 								_p2._offh_forced_model_refs = None
 						except Exception as _se:
 							import traceback
@@ -42094,7 +42884,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							try:
 								_p2._offh_spawn_batch_submitted_at = time.time()
 								from gui.mods.offhangar.logging import LOG_NOTE as _SUBMIT_NOTE
-								_SUBMIT_NOTE('LAN bot entities assembled: bots=%d elapsed_ms=%d' % (
+								_SUBMIT_NOTE('Offline bot entities assembled: bots=%d elapsed_ms=%d' % (
 									int(getattr(_p2, '_offh_auto_spawn_expected', 0) or 0),
 									int((_p2._offh_spawn_batch_submitted_at - float(getattr(_p2,
 										'_offh_spawn_batch_started_at', _p2._offh_spawn_batch_submitted_at))) * 1000.0)))
@@ -42116,7 +42906,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_prep_player._offh_lineup_prefetch_wait_logged = _now
 								try:
 									from gui.mods.offhangar.logging import LOG_NOTE as _WAIT_NOTE
-									_WAIT_NOTE('LAN lineup model fetch waiting: ready=%d/%d elapsed_ms=%d' % (
+									_WAIT_NOTE('Offline lineup model fetch waiting: ready=%d/%d elapsed_ms=%d' % (
 										len(getattr(_prep_player, '_offh_lineup_model_refs', {}) or {}),
 										len(_prepared_jobs), _elapsed_ms))
 								except Exception:
@@ -42127,7 +42917,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								_prep_player._offh_lineup_prefetch_refs = None
 								try:
 									from gui.mods.offhangar.logging import LOG_NOTE as _TIMEOUT_NOTE
-									_TIMEOUT_NOTE('LAN lineup model fetch timeout (%d ms) -> forcing ready and spawning bots!' % _elapsed_ms)
+									_TIMEOUT_NOTE('Offline lineup model fetch timeout (%d ms) -> forcing ready and spawning bots!' % _elapsed_ms)
 								except Exception:
 									pass
 							else:
@@ -42146,7 +42936,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						if _sp_wait_start <= 0.0:
 							_sp_wait_start = _now_sp
 							_prep_player._offh_space_gate_started_at = _sp_wait_start
-						if _sp_load_now < 0.85 and (_now_sp - _sp_wait_start) < 18.0:
+						if _sp_load_now < 0.75 and (_now_sp - _sp_wait_start) < 3.5:
 							_last_sp_log = float(getattr(_prep_player, '_offh_space_gate_logged_at', 0.0) or 0.0)
 							if _now_sp - _last_sp_log >= 2.0:
 								_prep_player._offh_space_gate_logged_at = _now_sp
@@ -42306,7 +43096,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							_pl = BigWorld.player()
 							_mv = globals().get('G_MOCK_VEHICLES', {}).get(victimID)
 							# One victim has one death transaction. Ammo-rack, hull-damage and
-							# delayed LAN snapshots can all report the same terminal transition;
+							# delayed snapshots can all report the same terminal transition;
 							# only the first report may credit a frag, notify retail UI or replace
 							# the native-owned chassis.
 							_settled = globals().setdefault('_offh_settled_deaths', set())
@@ -42467,7 +43257,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							except Exception as _frag_error:
 								LOG_DEBUG('Canonical frag update error:', str(_frag_error))
 							# One canonical score path covers shells, fire, ramming, drowning and
-							# LAN deaths. Repeat after the current event stack so the Flash panel
+							# Offline deaths. Repeat after the current event stack so the Flash panel
 							# observes the final alive flags even when its stock handler updates late.
 							try:
 								_offh_refresh_team_score(_pl)
@@ -43675,6 +44465,18 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						# one display per line (4 delivery paths reach here).
 						if not _offh_chat_once('bc', bcData):
 							return
+						# Mod chat commands are answered locally and never shown as a chat line.
+						_cc_reply = _offh_chat_command(bcData)
+						if _cc_reply is not None:
+							try:
+								_cc_m = getattr(MessengerDispatcher, 'g_instance', None)
+								_cc_bm = (getattr(_cc_m, 'battleMessenger', None) or getattr(_cc_m, 'currentWindow', None)) if _cc_m else None
+								if _cc_bm is not None:
+									_cc_html = _cc_reply.replace(u'&', u'&amp;').replace(u'<', u'&lt;').replace(u'>', u'&gt;')
+									_cc_bm.addFormattedMessage("<font color='#FFC363'>%s</font>" % _cc_html.encode('utf-8'), True)
+							except Exception as _cc_show_err:
+								LOG_NOTE('[CHAT_CMD_REPLY_ERR] %r' % (_cc_show_err,))
+							return
 						_offh_sync_battle_context_vids()
 						_offh_bot_chatter_player_text(bcData)
 						m = getattr(MessengerDispatcher, 'g_instance', None)
@@ -43700,7 +44502,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_offh_gui_step('post=chat_bc_fb')
 								except Exception:
 									pass
-							LOG_NOTE('[CHAT_BROADCAST_DISPLAY] text=%r' % (bcData.get('data'),))
+							LOG_DEBUG('[CHAT_BROADCAST_DISPLAY] text=%r' % (bcData.get('data'),))
 							try:
 								from gui.mods.offhangar.network import replay_machinima as _rm_mod
 								_rm_inst = getattr(_rm_mod, 'g_replayMachinima', None)
@@ -44078,7 +44880,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								if hasattr(player.arena, 'onPeriodChange'):
 									_battle_duration = 600 if str(globals().get('g_offh_battle_gameplay', 'ctf') or 'ctf') == 'assault' else 900
 
-									# LAN clients join the one server countdown at whatever value remains
+									# offline clients join the one server countdown at whatever value remains
 									# after their own loading time. Offline mode keeps the configured local
 									# countdown. Movement/shooting remain gated by period < 3.
 									from gui.mods.offhangar._constants import CONFIG_OPTIONS as _CFG_PB
@@ -44096,7 +44898,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									if _network_mode_enabled() and _server_deadline is not None:
 										_pb_len = max(0.0, float(_server_deadline) - time.time())
 										from gui.mods.offhangar.logging import LOG_NOTE as _TIMING_NOTE
-										_TIMING_NOTE('LAN server countdown joined with %.1f second(s) remaining' % _pb_len)
+										_TIMING_NOTE('Offline server countdown joined with %.1f second(s) remaining' % _pb_len)
 									if _pb_len > 0.05:
 										player.arena.period = 2
 										player.arena.periodLength = _pb_len
@@ -44363,7 +45165,7 @@ def _network_mode_enabled():
 
 
 def _offh_server_battle_remaining(player, fallback=900.0):
-	"""Use the server's projected end deadline when LAN timing is available."""
+	"""Use the server's projected end deadline when offline timing is available."""
 	try:
 		if _network_mode_enabled():
 			deadline = getattr(player, '_offhangar_network_combat_end_deadline', None)
@@ -44399,25 +45201,25 @@ def _join_network_waiting_room(player, vehInvID, cmdName):
 		from gui.mods.offhangar.network_battle import start_for_player
 		client = start_for_player(player)
 		if client is None:
-			raise RuntimeError('LAN client was not created')
+			raise RuntimeError('offline client was not created')
 		from gui.mods.offhangar.logging import LOG_NOTE
-		LOG_NOTE('LAN connection requested; queue screen waits for server welcome')
+		LOG_NOTE('Offline connection requested; queue screen waits for server welcome')
 		return True
 	except Exception:
 		from gui.mods.offhangar.logging import LOG_ERROR
-		LOG_ERROR('LAN waiting room connection setup failed')
+		LOG_ERROR('Offline waiting room connection setup failed')
 		LOG_CURRENT_EXCEPTION()
 		return False
 
 
 def show_network_waiting_queue_from_server(player):
-	"""Show Prebattle only after the LAN server accepted this client."""
+	"""Show Prebattle only after the offline server accepted this client."""
 	if player is None or getattr(player, '_offhangar_queue_cancelled', False):
 		return False
 	if not getattr(player, 'isInRandomQueue', False):
 		_show_waiting_queue(player)
 	from gui.mods.offhangar.logging import LOG_NOTE
-	LOG_NOTE('LAN JOIN confirmed; queue screen is now server-backed')
+	LOG_NOTE('Offline JOIN confirmed; queue screen is now server-backed')
 	return True
 
 
@@ -44429,7 +45231,7 @@ def _step_on_enqueued(player, vehInvID, cmdName):
 			_net_client = getattr(player, '_offhangar_network_client', None)
 			if _net_client is None or not _net_client.ready or _net_client.phase != 'battle':
 				from gui.mods.offhangar.logging import LOG_ERROR
-				LOG_ERROR('LAN arena start blocked: battle_start was not received')
+				LOG_ERROR('Offline arena start blocked: battle_start was not received')
 				return False
 			player._offhangar_network_team = _net_client.team
 			player._offhangar_network_map_name = _net_client.map_name
@@ -44439,7 +45241,7 @@ def _step_on_enqueued(player, vehInvID, cmdName):
 			except Exception:
 				pass
 		# Offline: coin-flip the player's side BEFORE the context is built, so
-		# the arena vehicles and the spawn half both use it. LAN keeps the
+		# the arena vehicles and the spawn half both use it. Offline mode keeps the
 		# server-assigned team.
 		if _net_client is None:
 			player._offhangar_team = _offh_roll_player_team()
@@ -44540,6 +45342,16 @@ def _step_on_enqueued(player, vehInvID, cmdName):
 				_forced = str(_FM_CFG.get('force_map', '') or '').strip()
 			except Exception:
 				_forced = ''
+			# A battle preset brings its own map and mode (offline only); the FORCE_MAP
+			# block below still falls back to ctf when the map does not support the mode.
+			try:
+				_mo_enq = _offh_match_preset() if _net_client is None else None
+				if _mo_enq is not None and _mo_enq.get('map'):
+					_forced = _mo_enq['map']
+					if _mo_enq.get('gameplay'):
+						gameplay = _mo_enq['gameplay']
+			except Exception:
+				pass
 			try:
 				_rp_meta = _get_replay_machinima().peek_replay_metadata()
 				if _rp_meta and _rp_meta[0]:
@@ -44608,7 +45420,7 @@ def _step_on_enqueued(player, vehInvID, cmdName):
 
 
 def start_network_battle_from_server(player, map_name, team):
-	"""Only the server's battle_start message may call this LAN transition."""
+	"""Only the server's battle_start message may call this offline transition."""
 	from gui.mods.offhangar.logging import LOG_NOTE, LOG_ERROR
 	if player is None:
 		LOG_ERROR('start_network_battle_from_server called with player=None')
@@ -44632,7 +45444,7 @@ def start_network_battle_from_server(player, map_name, team):
 		LOG_ERROR('start_network_battle_from_server failed: _step_on_enqueued returned False')
 		player._offhangar_network_arena_starting = False
 		return False
-	LOG_NOTE('LAN entering server battle map=%s team=%s vehInvID=%s' % (map_name, team, vehInvID))
+	LOG_NOTE('Offline entering server battle map=%s team=%s vehInvID=%s' % (map_name, team, vehInvID))
 	BigWorld.callback(0.05, lambda: _step_on_arena_created(BigWorld.player() or player, cmdName))
 	return True
 
@@ -44686,7 +45498,7 @@ def _schedule_arena_created_resilient(cmdName, player, queue_generation):
 
 
 def begin_offline_battle_queue(player, vehInvID, cmdName, cmd=0, args=()):
-	"""Start one local or LAN queue flow; all enqueue paths use this gate."""
+	"""Start one local or offline queue flow; all enqueue paths use this gate."""
 	try:
 		import BattleReplay
 		if getattr(getattr(BattleReplay, 'g_replayCtrl', None), 'isPlaying', False):
@@ -44704,6 +45516,10 @@ def begin_offline_battle_queue(player, vehInvID, cmdName, cmd=0, args=()):
 		vehInvID = _resolve_vehicle_inv_id(player, 0)
 	if not vehInvID:
 		LOG_DEBUG('OfflineBattle.skip no vehInvID', cmdName, cmd, args)
+		return False
+	from gui.mods.offhangar import command_handlers as _ch_queue
+	if _ch_queue.career_tank_in_battle(vehInvID):
+		LOG_DEBUG('OfflineBattle.skip vehicle is still in the battle its player left', cmdName, vehInvID)
 		return False
 	try:
 		from gui import WindowsManager as _WMg
@@ -44999,8 +45815,8 @@ def _offh_is_ru_client():
 
 
 def _offh_cycle_bot_difficulty_from_hangar():
-	"""Repurposed Hangar button (-998): cycles bots_per_team (15 -> 12 -> 10 -> 7 -> 5 -> 3 -> 1)
-	while keeping bot_difficulty permanently locked to 'hard' (Hardmode)."""
+	"""Repurposed Hangar button (-998): cycles bots_per_team (15 -> 12 -> 10 -> 7 -> 5 -> 3 -> 1).
+	Bot difficulty is config-only (bot_difficulty_allies / bot_difficulty_enemies)."""
 	import time as _t_df
 	_now_df = _t_df.time()
 	_last_df = float(globals().get('_offh_last_diff_toggle_at', 0.0) or 0.0)
@@ -45015,9 +45831,7 @@ def _offh_cycle_bot_difficulty_from_hangar():
 		order = (15, 12, 10, 7, 5, 3, 1)
 		next_b = order[(order.index(cur_b) + 1) % len(order)] if cur_b in order else 15
 		cfg['bots_per_team'] = next_b
-		cfg['bot_difficulty'] = 'hard'
 		_CFG_DF['bots_per_team'] = next_b
-		_CFG_DF['bot_difficulty'] = 'hard'
 		try:
 			_igm_df.save_menu_config(cfg, silent=True)
 		except TypeError:
@@ -45030,10 +45844,17 @@ def _offh_cycle_bot_difficulty_from_hangar():
 		except Exception:
 			pass
 		is_ru = _offh_is_ru_client()
+		# team_size_allies / team_size_enemies and a battle preset override this button.
+		_sz_a, _sz_e = next_b, next_b
+		try:
+			from gui.mods.offhangar import match_options as _mo_df
+			_sz_a, _sz_e = _mo_df.team_sizes(_CFG_DF, next_b)
+		except Exception:
+			pass
 		if is_ru:
-			msg = u'Количество ботов в бою: %dx%d.' % (next_b, next_b)
+			msg = u'Количество ботов в бою: %dx%d.' % (_sz_a, _sz_e)
 		else:
-			msg = u'Bots in battle: %dx%d.' % (next_b, next_b)
+			msg = u'Bots in battle: %dx%d.' % (_sz_a, _sz_e)
 		from gui.SystemMessages import SM_TYPE, pushMessage
 		pushMessage(msg, type=SM_TYPE.Information)
 	except Exception as e:

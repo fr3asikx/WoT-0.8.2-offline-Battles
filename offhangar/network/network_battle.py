@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""LAN transport for the offhangar network MVP.
+"""NET transport for the offhangar network MVP.
 
 The 0.8.2 client embeds Python 2, so this module intentionally uses only
 Python-2-compatible syntax and the standard library.  Socket I/O happens on a
@@ -37,7 +37,7 @@ g_lan_client = None
 
 
 def _system_message(message, level='information'):
-	"""Log LAN notification safely without triggering Scaleform pushMessage AV crash."""
+	"""Log NET notification safely without triggering Scaleform pushMessage AV crash."""
 	try:
 		LOG_NOTE('LAN_SYSMSG [%s]: %s' % (str(level), str(message)[:160]))
 		return True
@@ -356,17 +356,17 @@ class LANClient(object):
 		try:
 			try:
 				with open('worker_diag.log', 'a') as _df:
-					_df.write('[LAN] Connecting to %s:%s...\n' % (self.host, self.port))
+					_df.write('[NET] Connecting to %s:%s...\n' % (self.host, self.port))
 			except Exception: pass
-			LOG_NOTE('LAN connecting to %s:%s' % (self.host, self.port))
+			LOG_NOTE('NET connecting to %s:%s' % (self.host, self.port))
 			sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 			sock.settimeout(3.0)
 			sock.connect((self.host, self.port))
 			try:
 				with open('worker_diag.log', 'a') as _df:
-					_df.write('[LAN] Connected to %s:%s!\n' % (self.host, self.port))
+					_df.write('[NET] Connected to %s:%s!\n' % (self.host, self.port))
 			except Exception: pass
-			LOG_NOTE('LAN TCP connected to %s:%s' % (self.host, self.port))
+			LOG_NOTE('NET TCP connected to %s:%s' % (self.host, self.port))
 			try:
 				sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 			except Exception:
@@ -390,14 +390,14 @@ class LANClient(object):
 				sock.sendall(payload)
 			try:
 				with open('worker_diag.log', 'a') as _df:
-					_df.write('[LAN] Hello sent: %s\n' % json.dumps(hello))
+					_df.write('[NET] Hello sent: %s\n' % json.dumps(hello))
 			except Exception: pass
 			self.connected = True
 			self._sender_thread = threading.Thread(
 				target=self._sender_worker, name='offhangar-lan-sender')
 			self._sender_thread.setDaemon(True)
 			self._sender_thread.start()
-			LOG_NOTE('LAN hello sent (protocol %s, build %s)' % (
+			LOG_NOTE('NET hello sent (protocol %s, build %s)' % (
 				PROTOCOL_VERSION, CLIENT_BUILD))
 			while self.running:
 				try:
@@ -465,11 +465,11 @@ class LANClient(object):
 		except Exception as error:
 			try:
 				with open('worker_diag.log', 'a') as _df:
-					_df.write('[LAN] Error in _worker: %s\n' % str(error))
+					_df.write('[NET] Error in _worker: %s\n' % str(error))
 			except Exception: pass
 			if not self._stop_requested:
 				self._last_error = str(error)
-				LOG_ERROR('LAN connection failed to %s:%s: %s' % (self.host, self.port, self._last_error))
+				LOG_ERROR('NET connection failed to %s:%s: %s' % (self.host, self.port, self._last_error))
 		finally:
 			self.connected = False
 			self.running = False
@@ -488,7 +488,7 @@ class LANClient(object):
 			payload = (json.dumps(message, separators=(',', ':')) + '\n').encode('utf-8')
 			if len(payload) > MAX_MESSAGE_BYTES:
 				self._last_error = 'client message exceeded wire limit'
-				LOG_ERROR('LAN outbound message dropped: type=%s bytes=%d limit=%d' % (
+				LOG_ERROR('NET outbound message dropped: type=%s bytes=%d limit=%d' % (
 					str(message.get('type', '?')), len(payload), MAX_MESSAGE_BYTES))
 				return None
 			with self._send_lock:
@@ -770,7 +770,7 @@ class LANClient(object):
 			# authority.  A replica owns no native bot bodies, and accepting the
 			# promotion while _leaveArena is tearing the space down crashed the
 			# client: 0xC0000005 @ 0x00C66B43 right after "LEAVE_ARENA complete"
-			# and "LAN bot authority=2; local role=simulation authority".
+			# and "NET bot authority=2; local role=simulation authority".
 			# A MID-battle promotion (worker died while fighting) is deliberately
 			# NOT refused: phase is still 'battle' and no result was applied.
 			_refuse_promotion = False
@@ -783,7 +783,7 @@ class LANClient(object):
 				_result_applied = bool(getattr(
 					self.player, '_offhangar_network_result_applied', False))
 				if _result_applied or self.phase != 'battle':
-					LOG_NOTE('LAN authority promotion REFUSED: battle over '
+					LOG_NOTE('NET authority promotion REFUSED: battle over '
 						'(result_applied=%s phase=%s) - staying a relay client' % (
 							_result_applied, self.phase))
 					will_be_authority = False
@@ -797,10 +797,10 @@ class LANClient(object):
 			try:
 				from gui.mods.offhangar.offline_battle import release_native_bots_for_replica
 				if not release_native_bots_for_replica(self.player):
-					LOG_ERROR('LAN native authority demotion could not release bot bodies')
+					LOG_ERROR('NET native authority demotion could not release bot bodies')
 					return False
 			except Exception:
-				LOG_ERROR('LAN native authority demotion failed before snapshot apply')
+				LOG_ERROR('NET native authority demotion failed before snapshot apply')
 				return False
 			self.player._offhangar_network_authority_demotion_pending = False
 			# Drop relay interpolation targets which were sampled before this client
@@ -849,8 +849,8 @@ class LANClient(object):
 			self.player._offhangar_network_authority_handoff_pending = False
 		if changed and self.phase == 'battle':
 			role = 'simulation authority' if self.player._offhangar_network_is_authority else 'relay client'
-			LOG_NOTE('LAN bot authority=%s; local role=%s' % (authority_id, role))
-			_system_message('LAN battle authority: player %s (%s).' % (authority_id, role))
+			LOG_NOTE('NET bot authority=%s; local role=%s' % (authority_id, role))
+			_system_message('NET battle authority: player %s (%s).' % (authority_id, role))
 		return True
 
 	def _load_bot_orders(self, message):
@@ -897,9 +897,9 @@ class LANClient(object):
 		if selected_map:
 			message['map'] = str(selected_map)
 		if not self._send(message):
-			LOG_ERROR('LAN could not send battle start request')
+			LOG_ERROR('NET could not send battle start request')
 			return False
-		LOG_NOTE('LAN battle start requested map=%s; waiting for server broadcast' % (
+		LOG_NOTE('NET battle start requested map=%s; waiting for server broadcast' % (
 			str(selected_map or self.map_name)))
 		return True
 
@@ -910,16 +910,16 @@ class LANClient(object):
 		from gui.mods.offhangar._constants import CONFIG_OPTIONS
 		queue_time = float(CONFIG_OPTIONS.get('queue_wait_time_seconds', 3.0))
 		queue_time = max(1.5, min(queue_time, 15.0))
-		LOG_NOTE('LAN queue auto-start scheduled in %.1fs' % queue_time)
+		LOG_NOTE('NET queue auto-start scheduled in %.1fs' % queue_time)
 
 		def _auto_start_fire():
 			if not self.running or not self.connected or not self.ready:
 				return
 			if getattr(self.player, '_offhangar_queue_cancelled', False):
-				LOG_NOTE('LAN queue auto-start cancelled by player')
+				LOG_NOTE('NET queue auto-start cancelled by player')
 				return
 			if self.phase == 'waiting' and not self.battle_started and not self.start_requested:
-				LOG_NOTE('LAN queue timer expired: auto-requesting battle start!')
+				LOG_NOTE('NET queue timer expired: auto-requesting battle start!')
 				self.request_start()
 
 		try:
@@ -1079,7 +1079,7 @@ class LANClient(object):
 				self._handle_message(message)
 			except Exception:
 				import traceback
-				LOG_ERROR('LAN client message error: %s\n%s' % (repr(message), traceback.format_exc()))
+				LOG_ERROR('NET client message error: %s\n%s' % (repr(message), traceback.format_exc()))
 			if message_started is not None:
 				with self._pending_lock:
 					self._diag_snapshot_apply_seconds += max(
@@ -1094,7 +1094,7 @@ class LANClient(object):
 			if diagnostic is not None:
 				window = max(0.001, diagnostic['window'])
 				LOG_NOTE(
-					'LAN NET window=%.1fs chunks=%.1f/s messages=%.1f/s snapshots=%.1f/s '
+					'NET NET window=%.1fs chunks=%.1f/s messages=%.1f/s snapshots=%.1f/s '
 					'bot_updates=%.1f/s max_socket_gap=%dms max_snapshot_gap=%dms '
 					'max_bot_gap=%dms max_queue_age=%dms '
 					'max_pending=%d poll=%.2fms/%dc snapshot_apply=%.2fms/%dc rtt=%s' % (
@@ -1116,7 +1116,7 @@ class LANClient(object):
 						'pending' if self.rtt_ms is None else '%dms' % int(round(self.rtt_ms))))
 		if self._last_error and not self._error_notified:
 			self._error_notified = True
-			_system_message('LAN connection error: %s' % self._last_error, 'error')
+			_system_message('NET connection error: %s' % self._last_error, 'error')
 		if self.running:
 			self._schedule_poll()
 
@@ -1187,10 +1187,10 @@ class LANClient(object):
 			self.player._offhangar_network_spawn = self.spawn
 			self.player._offhangar_network_map_name = self.map_name
 			self.player._offhangar_network_ready = True
-			LOG_NOTE('LAN welcome id=%s name=%s vehicle=%s team=%s slot=%s map=%s phase=%s' % (
+			LOG_NOTE('NET welcome id=%s name=%s vehicle=%s team=%s slot=%s map=%s phase=%s' % (
 				self.player_id, self.name, self.vehicle, self.team, self.slot,
 				self.map_name, self.phase))
-			_system_message('Connected to LAN server as %s (team %s).' % (
+			_system_message('Connected to NET server as %s (team %s).' % (
 				self.name, self.team))
 			try:
 				import os as _os_wm
@@ -1217,7 +1217,7 @@ class LANClient(object):
 						BigWorld.callback(0.25, lambda: _publish_queue_count(
 							self.player, self.waiting_count) if self.phase == 'waiting' else None)
 				except Exception:
-					LOG_ERROR('LAN could not open the queue screen after welcome')
+					LOG_ERROR('NET could not open the queue screen after welcome')
 		elif kind == 'roster':
 			players = message.get('players') or []
 			count = len(players)
@@ -1234,7 +1234,7 @@ class LANClient(object):
 				pass
 			if count != getattr(self.player, '_offhangar_network_roster_count', -1):
 				self.player._offhangar_network_roster_count = count
-				LOG_NOTE('LAN waiting room: %d player(s); choose a map and click START BATTLE' % count)
+				LOG_NOTE('NET waiting room: %d player(s); choose a map and click START BATTLE' % count)
 			if self.phase == 'waiting':
 				try:
 					import os as _os_wm_ui2
@@ -1272,9 +1272,9 @@ class LANClient(object):
 				pass
 			self._set_authority(message.get('bot_authority_id'))
 			delay = max(0.0, min(5.0, _finite_float(message.get('delay'), 0.0)))
-			LOG_NOTE('LAN BATTLE START received: map=%s players=%d delay=%.2f' % (
+			LOG_NOTE('NET BATTLE START received: map=%s players=%d delay=%.2f' % (
 				self.map_name, len(message.get('players') or []), delay))
-			_system_message('LAN battle starting: %s, %d player(s).' % (
+			_system_message('NET battle starting: %s, %d player(s).' % (
 				self.map_name, len(message.get('players') or [])))
 
 			def _start_from_server():
@@ -1292,18 +1292,18 @@ class LANClient(object):
 					start_network_battle_from_server(active_player, self.map_name, self.team)
 				except Exception:
 					import traceback
-					LOG_ERROR('LAN failed to enter battle after server start: %s' % traceback.format_exc())
+					LOG_ERROR('NET failed to enter battle after server start: %s' % traceback.format_exc())
 
 			BigWorld.callback(delay, _start_from_server)
 		elif kind == 'start_denied':
 			self.start_requested = False
 			code = message.get('code')
 			if code == 'already_started':
-				LOG_NOTE('LAN start denied ignored: battle already starting')
+				LOG_NOTE('NET start denied ignored: battle already starting')
 				return
-			LOG_NOTE('LAN start denied: %s (players=%s)' % (
+			LOG_NOTE('NET start denied: %s (players=%s)' % (
 				code, message.get('players')))
-			_system_message('LAN battle could not start: %s.' % (
+			_system_message('NET battle could not start: %s.' % (
 				code or 'request denied'), 'warning')
 			try:
 				from gui.mods.offhangar.lan_waiting_room import set_status
@@ -1353,13 +1353,13 @@ class LANClient(object):
 						_act_p._offhangar_network_bot_manifest = list(installed)
 				except Exception:
 					pass
-				LOG_NOTE('LAN bot manifest accepted: %d bot(s)' % len(result_ids))
+				LOG_NOTE('NET bot manifest accepted: %d bot(s)' % len(result_ids))
 			else:
 				pending['state'] = 'rejected'
 				pending['code'] = str(message.get('code') or 'rejected')
-				LOG_ERROR('LAN bot manifest rejected:', pending['code'])
+				LOG_ERROR('NET bot manifest rejected:', pending['code'])
 				_system_message(
-					'LAN server rejected the canonical bot lineup.', 'error')
+					'NET server rejected the canonical bot lineup.', 'error')
 		elif kind == 'snapshot':
 			if not _fence_local_health_round(
 					self.player, message.get('round_id')):
@@ -1386,10 +1386,10 @@ class LANClient(object):
 				self.rtt_ms = sample if self.rtt_ms is None else self.rtt_ms * 0.75 + sample * 0.25
 		elif kind == 'error':
 			self._last_error = message.get('message') or message.get('code') or 'server error'
-			LOG_ERROR('LAN server error:', self._last_error)
+			LOG_ERROR('NET server error:', self._last_error)
 			if not self._error_notified:
 				self._error_notified = True
-				_system_message('LAN server error: %s' % self._last_error, 'error')
+				_system_message('NET server error: %s' % self._last_error, 'error')
 
 
 def _network_config():
@@ -1401,7 +1401,7 @@ def _network_config():
 
 
 def queue_info_for_player(player):
-	"""Build the exact 0.8.2 Prebattle queue payload from the LAN roster."""
+	"""Build the exact 0.8.2 Prebattle queue payload from the NET roster."""
 	from gui.mods.offhangar.offline_battle import _network_mode_enabled
 	if not _network_mode_enabled():
 		return None
@@ -1438,13 +1438,13 @@ def queue_info_for_player(player):
 				classes[class_index] += 1
 				levels[level] += 1
 			except Exception as error:
-				LOG_ERROR('LAN queue vehicle classification failed:', str(error))
+				LOG_ERROR('NET queue vehicle classification failed:', str(error))
 				classes[0] += 1
 				levels[1] += 1
 	except Exception as error:
 		# A malformed/custom vehicle must not make the queue page fail to open.
 		# Preserve the true total when the descriptor subsystem itself is absent.
-		LOG_ERROR('LAN queue vehicle classification failed:', str(error))
+		LOG_ERROR('NET queue vehicle classification failed:', str(error))
 		classes = [0, 0, 0, 0, 0]
 		levels = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 		fallback_count = min(len(roster), 999)
@@ -1473,10 +1473,10 @@ def _publish_queue_count(player, count):
 		return False
 	try:
 		player.receiveQueueInfo(qinfo, {})
-		LOG_NOTE('LAN queue UI updated: %d connected player(s)' % int(count))
+		LOG_NOTE('NET queue UI updated: %d connected player(s)' % int(count))
 		return True
 	except Exception:
-		LOG_ERROR('LAN queue UI update failed')
+		LOG_ERROR('NET queue UI update failed')
 		return False
 
 
@@ -1530,7 +1530,7 @@ def _selected_vehicle_details(player):
 			if compact_descr:
 				break
 	except Exception as exc:
-		LOG_DEBUG('LAN CurrentVehicle resolution failed:', str(exc))
+		LOG_DEBUG('NET CurrentVehicle resolution failed:', str(exc))
 	if not compact_descr:
 		try:
 			selected_id = getattr(player, '_offhangar_network_pending_veh_id', 0) or 0
@@ -1544,7 +1544,7 @@ def _selected_vehicle_details(player):
 				except Exception:
 					compact_descr = 0
 		except Exception as exc:
-			LOG_DEBUG('LAN inventory vehicle resolution failed:', str(exc))
+			LOG_DEBUG('NET inventory vehicle resolution failed:', str(exc))
 			compact_descr = 0
 	if compact_descr:
 		try:
@@ -1554,7 +1554,7 @@ def _selected_vehicle_details(player):
 			if details is not None:
 				return details
 		except Exception as exc:
-			LOG_DEBUG('LAN compact descriptor resolution failed:', str(exc))
+			LOG_DEBUG('NET compact descriptor resolution failed:', str(exc))
 	try:
 		descriptor = getattr(player, 'vehicleTypeDescriptor', None)
 		details = _descriptor_details(descriptor)
@@ -1562,8 +1562,8 @@ def _selected_vehicle_details(player):
 			return details
 	except Exception:
 		pass
-	LOG_ERROR('LAN selected vehicle could not be resolved; using MS-1 fallback')
-	_system_message('LAN could not read the selected tank; using MS-1 with 100 HP.', 'error')
+	LOG_ERROR('NET selected vehicle could not be resolved; using MS-1 fallback')
+	_system_message('NET could not read the selected tank; using MS-1 with 100 HP.', 'error')
 	return 'ussr:MS-1', 100
 
 
@@ -1573,7 +1573,7 @@ def _lan_start_step(cfg, step):
 	Reproduced 04.10 15:13: after a clean exit into a working hangar
 	(`HANGAR_IFACE currentInterface=hangar`, `HANGAR_DATA onVehiclesUpdate=called`,
 	`LOBBY_TAIL chain already complete`), pressing Battle! again logged
-	`LAN selected vehicle resolved: ussr:T62A (1950 HP)` and the process died with
+	`NET selected vehicle resolved: ussr:T62A (1950 HP)` and the process died with
 	`EXCEPTION_ACCESS_VIOLATION : 0xC0000005 @ 0x00C66B43` - the same address as the
 	earlier hangar crash. A native access violation is not caught by try/except and
 	leaves no traceback, so the only way to localise it is a marker plus a log flush
@@ -1616,9 +1616,9 @@ def start_for_player(player):
 	_lan_start_step(cfg, '1_enter old_exists=%s old_running=%s host=%s port=%s' % (
 		old is not None, bool(getattr(old, 'running', False)), host, port))
 	vehicle, max_health = _selected_vehicle_details(player)
-	LOG_NOTE('LAN selected vehicle resolved: %s (%s HP)' % (vehicle, max_health))
+	LOG_NOTE('NET selected vehicle resolved: %s (%s HP)' % (vehicle, max_health))
 	_lan_start_step(cfg, '2_vehicle_resolved pre_system_message')
-	_system_message('Connecting to LAN server %s:%s with %s...' % (host, port, vehicle))
+	_system_message('Connecting to NET server %s:%s with %s...' % (host, port, vehicle))
 	_lan_start_step(cfg, '3_system_message_done')
 	global g_lan_client
 	client = LANClient(player, host, port, name, vehicle, max_health)
@@ -1677,12 +1677,12 @@ def request_battle_start(player, map_name=None):
 		return False
 	client = getattr(player, '_offhangar_network_client', None) or g_lan_client
 	if client is None or not client.running:
-		LOG_NOTE('LAN start button ignored: click Battle! and wait for JOIN first')
-		_system_message('Click Battle! and wait for the LAN JOIN before starting.', 'warning')
+		LOG_NOTE('NET start button ignored: click Battle! and wait for JOIN first')
+		_system_message('Click Battle! and wait for the NET JOIN before starting.', 'warning')
 		return True
 	if not client.ready:
-		LOG_NOTE('LAN start button ignored while still connecting')
-		_system_message('Still connecting to the LAN server.', 'warning')
+		LOG_NOTE('NET start button ignored while still connecting')
+		_system_message('Still connecting to the NET server.', 'warning')
 		return True
 	if client.phase == 'waiting':
 		client.request_start(map_name)
@@ -2488,10 +2488,10 @@ def install_network_hud_metrics():
 			return original(stats, fps, ping, lag, recorded_fps)
 		stats_class.updateDebugInfo = _network_update
 		stats_class._offhangar_network_metrics = True
-		LOG_NOTE('LAN native ping/lag HUD metrics installed')
+		LOG_NOTE('NET native ping/lag HUD metrics installed')
 		return True
 	except Exception as error:
-		LOG_ERROR('LAN native ping/lag HUD metrics install failed:', str(error))
+		LOG_ERROR('NET native ping/lag HUD metrics install failed:', str(error))
 		return False
 
 
@@ -2767,7 +2767,7 @@ def _set_remote_spot_visibility(player, mock, visible):
 				dx = float(mock.position.x) - float(local.position.x)
 				dz = float(mock.position.z) - float(local.position.z)
 				distance = math.sqrt(dx * dx + dz * dz)
-			LOG_NOTE('LAN remote human visibility server_id=%s visible=%s distance=%.1fm' % (
+			LOG_NOTE('NET remote human visibility server_id=%s visible=%s distance=%.1fm' % (
 				str(getattr(mock, '_network_server_id', '?')),
 				str(bool(visible)), distance))
 		except Exception:
@@ -2791,7 +2791,7 @@ def _remote_proximity_visibility(player, mock, now):
 
 
 def update_remote_spotting(player, mock, force=False):
-	"""Apply the shared 0.8.2 spotting result to one LAN vehicle."""
+	"""Apply the shared 0.8.2 spotting result to one NET vehicle."""
 	if player is None or mock is None:
 		return False
 	alive = bool(getattr(mock, 'isAlive', True)) and int(getattr(mock, 'health', 0) or 0) > 0
@@ -2826,12 +2826,12 @@ def update_remote_spotting(player, mock, force=False):
 			# shared battle adapter failed to load. Normal installs never use this.
 			visible = _remote_proximity_visibility(player, mock, now)
 	except Exception as error:
-		# A spotting data bug must not make a nearby LAN player permanently
+		# A spotting data bug must not make a nearby NET player permanently
 		# invisible. Log the first failure with its actual cause and retain only the
 		# native 50 m proximity guarantee until the next successful shared pass.
 		if not getattr(mock, '_network_spot_error_logged', False):
 			mock._network_spot_error_logged = True
-			LOG_ERROR('LAN remote spotting failed server_id=%s: %s' % (
+			LOG_ERROR('NET remote spotting failed server_id=%s: %s' % (
 				str(getattr(mock, '_network_server_id', '?')), str(error)))
 		visible = _remote_proximity_visibility(player, mock, now)
 	return _set_remote_spot_visibility(player, mock, visible)
@@ -3329,7 +3329,7 @@ def advance_network_smoothing(player, mocks, frame_dt):
 				continue
 			vx, vy, vz = getattr(mock, '_network_target_velocity', (0.0, 0.0, 0.0))
 			# Explicit authority velocity makes prediction useful even when the
-			# authority renders below 30 FPS. Keep the LAN horizon bounded so a lost
+			# authority renders below 30 FPS. Keep the NET horizon bounded so a lost
 			# packet cannot make a tank coast indefinitely.
 			predict = max(0.0, min(
 				now - float(getattr(mock, '_network_target_time', now)),
@@ -3605,7 +3605,7 @@ def _apply_remote_state(player, state):
 						pending.pop(server_id, None)
 				except Exception:
 					pending.pop(server_id, None)
-					LOG_ERROR('LAN remote spawn failed:', server_id)
+					LOG_ERROR('NET remote spawn failed:', server_id)
 				finally:
 					player._forced_spawn_pos = None
 					player._forced_spawn_team = None
@@ -3705,7 +3705,7 @@ def _apply_bot_state(player, state, force_authority_pose=False, mock=None,
 							nav_key, nav_target)
 					if not getattr(player, '_offhangar_network_server_navigation_logged', False):
 						player._offhangar_network_server_navigation_logged = True
-						LOG_NOTE('LAN server-baked navigation waypoints active')
+						LOG_NOTE('NET server-baked navigation waypoints active')
 		elif nav_source == 'client_fallback':
 			nav_revision = int(state.get('nav_order_revision', 0) or 0)
 			mock._network_navigation_target = None
@@ -3728,7 +3728,7 @@ def _apply_bot_state(player, state, force_authority_pose=False, mock=None,
 				# resurrect a locally settled death without also rolling back its frag,
 				# score, kill feed and wreck transaction. Keep the ownership fence closed
 				# instead of creating a half-revived bot.
-				LOG_ERROR('LAN authority handoff rejected bot resurrection:',
+				LOG_ERROR('NET authority handoff rejected bot resurrection:',
 				          state.get('id'))
 				return False
 			world = _world_from_server(player, state)
@@ -3760,7 +3760,7 @@ def _apply_bot_state(player, state, force_authority_pose=False, mock=None,
 						present(mock, world, world_aim_yaw, mock._gun_pitch,
 							state.get('shell_index', 0))
 				except Exception:
-					LOG_ERROR('LAN bot shot presentation failed:', state.get('id'))
+					LOG_ERROR('NET bot shot presentation failed:', state.get('id'))
 			mock._network_seen_fire_seq = fire_seq
 			mock._network_bot_fire_seq = max(
 				int(getattr(mock, '_network_bot_fire_seq', 0) or 0), fire_seq)
@@ -3828,7 +3828,7 @@ def _apply_bot_state(player, state, force_authority_pose=False, mock=None,
 				mock._network_spot_initialized = True
 		return True
 	except Exception:
-		LOG_ERROR('LAN bot state apply failed:', state.get('id'))
+		LOG_ERROR('NET bot state apply failed:', state.get('id'))
 		return False
 
 
@@ -3864,7 +3864,7 @@ def _apply_snapshot(player, message):
 			except Exception:
 				if handoff:
 					rules_apply_ok = False
-				LOG_ERROR('LAN rules state apply failed')
+				LOG_ERROR('NET rules state apply failed')
 	bot_states = message.get('bots') or []
 	# One failed server path must reactivate the client navigator for that bot.
 	# Using only the latest successful waypoint timestamp made 28 successful bots
@@ -3883,11 +3883,11 @@ def _apply_snapshot(player, message):
 		player._offhangar_network_bot_snapshots_deferred = True
 		if not getattr(player, '_offhangar_network_bot_defer_logged', False):
 			player._offhangar_network_bot_defer_logged = True
-			LOG_NOTE('LAN replica bot snapshots deferred until lineup is ready')
+			LOG_NOTE('NET replica bot snapshots deferred until lineup is ready')
 	else:
 		if getattr(player, '_offhangar_network_bot_snapshots_deferred', False):
 			player._offhangar_network_bot_snapshots_deferred = False
-			LOG_NOTE('LAN replica bot snapshots resumed with complete lineup')
+			LOG_NOTE('NET replica bot snapshots resumed with complete lineup')
 		bot_index = _network_mock_indexes()[1]
 		handoff_applied = set()
 		for state in bot_states:
@@ -3925,7 +3925,7 @@ def _apply_snapshot(player, message):
 					try:
 						_streaming_ready = _streaming_callback() is True
 					except Exception:
-						LOG_ERROR('LAN authority streaming gate failed')
+						LOG_ERROR('NET authority streaming gate failed')
 				if _streaming_ready:
 					player._offhangar_network_authority_handoff_pending = False
 	result = message.get('battle_result')
@@ -3949,9 +3949,9 @@ def _apply_capture_reset_event(player, target_mock, event, attacker=None):
 		callback = getattr(offline, 'apply_network_capture_damage', None) if offline is not None else None
 		if callable(callback):
 			callback(player, target_mock, attacker, damage, critical,
-				'LAN %s' % str(event.get('kind') or 'hit'))
+				'NET %s' % str(event.get('kind') or 'hit'))
 	except Exception:
-		LOG_ERROR('LAN capture reset event failed:', event.get('kind'))
+		LOG_ERROR('NET capture reset event failed:', event.get('kind'))
 
 
 def _handle_events(player, events):
@@ -3985,7 +3985,7 @@ def _handle_events(player, events):
 				player._offhangar_network_announced_authority_id = None
 		elif kind == 'bot_manifest':
 			player._offhangar_network_bot_manifest = event.get('bots') or []
-			LOG_NOTE('LAN bot manifest received: %d bot(s)' % len(
+			LOG_NOTE('NET bot manifest received: %d bot(s)' % len(
 				player._offhangar_network_bot_manifest))
 		elif kind == 'battle_result':
 			if not getattr(player, '_offhangar_network_result_applied', False):
@@ -4010,9 +4010,9 @@ def _handle_events(player, events):
 					present(attacker_mock, start, aim_yaw,
 						_finite_float(event.get('gun_pitch')), event.get('shell_index', 0))
 			except Exception:
-				LOG_ERROR('LAN remote shot presentation failed')
+				LOG_ERROR('NET remote shot presentation failed')
 		elif kind == 'hit':
-			LOG_DEBUG('LAN hit attacker=%s target=%s damage=%s' % (
+			LOG_DEBUG('NET hit attacker=%s target=%s damage=%s' % (
 				event.get('attacker'), event.get('target'), event.get('damage')))
 			target_id = event.get('target')
 			attacker_server_id = event.get('attacker')
@@ -4038,7 +4038,7 @@ def _handle_events(player, events):
 							attacker_server_id == getattr(player, '_offhangar_network_id', None),
 							bool(event.get('dead', False)))
 				except Exception:
-					LOG_ERROR('LAN hit presentation failed')
+					LOG_ERROR('NET hit presentation failed')
 				try:
 					record_stats = getattr(offline, 'record_network_combat_stats', None) if offline is not None else None
 					if callable(record_stats):
@@ -4047,7 +4047,7 @@ def _handle_events(player, events):
 							is_local, mock, event.get('damage', 0),
 							event.get('shot_result', 2), bool(event.get('dead', False)))
 				except Exception:
-					LOG_ERROR('LAN hit statistics failed')
+					LOG_ERROR('NET hit statistics failed')
 				server_health = int(event.get('health', getattr(mock, 'health', 0)) or 0)
 				if is_local:
 					delta = _advance_local_server_health(player, server_health)
@@ -4103,7 +4103,7 @@ def _handle_events(player, events):
 							attacker_server_id == getattr(player, '_offhangar_network_id', None),
 							bool(event.get('dead', False)))
 				except Exception:
-					LOG_ERROR('LAN bot hit presentation failed')
+					LOG_ERROR('NET bot hit presentation failed')
 				try:
 					record_stats = getattr(offline, 'record_network_combat_stats', None) if offline is not None else None
 					if callable(record_stats):
@@ -4112,7 +4112,7 @@ def _handle_events(player, events):
 							False, mock, event.get('damage', 0),
 							event.get('shot_result', 2), bool(event.get('dead', False)))
 				except Exception:
-					LOG_ERROR('LAN bot-hit statistics failed')
+					LOG_ERROR('NET bot-hit statistics failed')
 				_push_mock_health(player, mock, event.get('health', mock.health),
 					mock.maxHealth, not bool(event.get('dead', False)),
 					_local_entity_id_for_server(player, attacker_server_id), False)
@@ -4138,7 +4138,7 @@ def _handle_events(player, events):
 							event.get('shot_result', 2), event.get('damage', 0), 0,
 							is_local, False, bool(event.get('dead', False)))
 				except Exception:
-					LOG_ERROR('LAN bot-human hit presentation failed')
+					LOG_ERROR('NET bot-human hit presentation failed')
 				try:
 					record_stats = getattr(offline, 'record_network_combat_stats', None) if offline is not None else None
 					if callable(record_stats):
@@ -4146,7 +4146,7 @@ def _handle_events(player, events):
 							event.get('damage', 0), event.get('shot_result', 2),
 							bool(event.get('dead', False)))
 				except Exception:
-					LOG_ERROR('LAN bot-human statistics failed')
+					LOG_ERROR('NET bot-human statistics failed')
 				server_health = int(event.get(
 					'health', getattr(target_mock, 'health', 0)) or 0)
 				if is_local:

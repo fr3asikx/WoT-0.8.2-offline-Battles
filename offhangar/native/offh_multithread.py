@@ -145,6 +145,8 @@ class NativeMultithreadCoordinator(object):
 		self._has_win_fix = bool(self.native is not None and hasattr(self.native, 'fix_window_mode'))
 		self._has_d3d9_low_latency = bool(self.native is not None and hasattr(self.native, 'apply_d3d9_low_latency'))
 		self._has_scan_target = bool(self.native is not None and hasattr(self.native, 'native_scan_outline_and_autoaim'))
+		self._has_score_headings_batch = bool(self.native is not None and hasattr(self.native, 'native_score_headings_batch'))
+		self._score_headings_out = array.array('f', [0.0] * 16)
 		self.d3d9_latency_out = array.array('f', [0.0, 0.0])
 		self.target_scan_in = array.array('f', [0.0] * 256)
 		self.target_scan_out = array.array('f', [0.0] * 8)
@@ -400,16 +402,14 @@ class NativeMultithreadCoordinator(object):
 			cell_sz = float(baked_graph.get('cell_size', 4.0) or 4.0)
 			heights_mm = baked_graph.get('heights_mm') or ()
 			hazards = baked_graph.get('hazards')
-			bake = baked_graph.get('bake') if isinstance(baked_graph.get('bake'), dict) else {}
-			dry_only = bool(bake.get('dry_only_routes', True))
-			hazard_mask = 15 if dry_only else 7
+			hazard_mask = 1
 			if nx < 2 or nz < 2 or len(heights_mm) < nx * nz:
 				return False
 			has_haz = bool(hazards is not None and len(hazards) >= nx * nz)
 			haz_halo = bytearray(nx * nz)
 			if has_haz:
 				for idx in xrange(nx * nz):
-					if (int(hazards[idx]) & hazard_mask) != 0:
+					if (int(hazards[idx]) & 1) != 0:
 						cx = idx % nx
 						cz = idx // nx
 						for nz_i in xrange(max(0, cz - 1), min(nz, cz + 2)):
@@ -421,13 +421,11 @@ class NativeMultithreadCoordinator(object):
 				val = heights_mm[idx]
 				if val is None:
 					if has_haz and (int(hazards[idx]) & 1) != 0:
-						f_arr[idx] = 0.0 + 10000.0
+						f_arr[idx] = 0.0 + 20000.0
 					else:
-						# Impassable cell: encode +10000.0 hazard flag so is_cell_obstacle_nolock (>5000) blocks movement,
-						# without inventing a +500m heightfield wall on railway tracks/rubble/corner halos that breaks LOS!
 						f_arr[idx] = 0.0 + 10000.0
-				elif has_haz and (int(hazards[idx]) & hazard_mask) != 0:
-					f_arr[idx] = (float(val) * 0.001) + 10000.0
+				elif has_haz and (int(hazards[idx]) & 1) != 0:
+					f_arr[idx] = (float(val) * 0.001) + 20000.0
 				elif haz_halo[idx]:
 					f_arr[idx] = (float(val) * 0.001) + 20000.0
 				else:
@@ -694,6 +692,21 @@ class NativeMultithreadCoordinator(object):
 	def has_ram_contact_cached(self, eid):
 		return self.cached_ram_id.get(int(eid), -1) >= 0
 
+	def score_headings_batch_fast(self, x, y, z, desired_yaw, lookahead, half_width):
+		if not getattr(self, '_has_score_headings_batch', False):
+			return None
+		try:
+			sbuf = self._score_headings_out
+			sbuf[15] = 0.0
+			self.native.native_score_headings_batch(
+				float(x), float(y), float(z),
+				float(desired_yaw), float(lookahead), float(half_width), sbuf)
+			if sbuf[15] > 0.5:
+				return sbuf
+		except Exception:
+			pass
+		return None
+
 	def eyes_scan_fast(self, space_id, x, y, z, yaw, lookahead, half_width):
 		if self.native is None or not hasattr(self.native, 'native_eyes_scan'):
 			return None
@@ -702,92 +715,17 @@ class NativeMultithreadCoordinator(object):
 			if ebuf is None:
 				ebuf = array.array('f', [0.0] * 10)
 				self._eyes_out_buf = ebuf
-			cbuf = getattr(self, '_collide_out_buf', None)
-			if cbuf is None:
-				cbuf = array.array('f', [0.0] * 10)
-				self._collide_out_buf = cbuf
-			sid = int(space_id)
-			fx = float(x); fy = float(y); fz = float(z)
-			fyaw = float(yaw); flook = float(lookahead); fhw = float(half_width)
-			self.native.native_eyes_scan(sid, fx, fy, fz, fyaw, flook, fhw, ebuf)
+			self.native.native_eyes_scan(
+				int(space_id), float(x), float(y), float(z),
+				float(yaw), float(lookahead), float(half_width), ebuf)
 			code = float(ebuf[0])
 			if code > 1.5:
 				return None
-			end_y = float(ebuf[1]); mid_y = float(ebuf[2])
-			hit_d = float(ebuf[3]); hit_mat = int(ebuf[4])
-			ly = float(ebuf[5]); ry = float(ebuf[6])
-			s = math.sin(fyaw); c = math.cos(fyaw)
-			lx = c; lz = -s
-			# If C++ ground probe reported a steep step (hit_mat < 0), check if it actually hit
-			# the roof of a crushable house/shed/fence (matKind 71..100) ahead of the tank!
-			if code <= 0.5 and hit_mat < 0 and hasattr(self.native, 'native_collide_segment'):
-				for off_r in (0.0, -fhw, fhw):
-					ox_r = lx * off_r; oz_r = lz * off_r
-					for h_r in (1.15, 0.58):
-						self.native.native_collide_segment(
-							sid, fx + ox_r, fy + h_r, fz + oz_r,
-							fx + ox_r + s * flook, fy + h_r, fz + oz_r + c * flook,
-							136, 0, cbuf)
-						if float(cbuf[0]) == 1.0:
-							mk_roof = int(cbuf[7])
-							if 71 <= mk_roof <= 100:
-								return (False, fy, fy, float(cbuf[9]), mk_roof, fy, fy)
-			# v12.3 Anti-Rock-Trap & Steep Grade/Tilt Checks when C++ sweep reports code > 0.5:
-			if code > 0.5:
-				mid_d_chk = max(2.0, flook * 0.5)
-				# 1) Reject extreme track cross-tilt (one track on a boulder/rock or cliff lip)
-				if abs(ly - ry) > max(1.05, fhw * 0.72):
-					return (False, end_y, mid_y, mid_d_chk, -1, ly, ry)
-				# 2) Reject steep steps / boulder tops that exceeded safe climbing/dropping grade
-				if ((mid_y - fy) > mid_d_chk * 0.44 or (mid_y - fy) < -(mid_d_chk * 0.40 + 0.55) or
-						(end_y - mid_y) > mid_d_chk * 0.44 or (end_y - mid_y) < -(mid_d_chk * 0.40 + 0.55)):
-					return (False, end_y, mid_y, mid_d_chk, -1, ly, ry)
-			if code > 0.5 and hasattr(self.native, 'native_collide_segment'):
-				# 3) If ground ahead rises (> 0.60m), cast a horizontal nose probe at fy + 0.85m
-				#    so boulders whose flat top fooled the vertical ground probe are caught by their steep front face!
-				if (mid_y > fy + 0.60 or end_y > fy + 0.85):
-					d_nose = min(flook, 5.2)
-					nx_e = fx + s * d_nose; nz_e = fz + c * d_nose
-					for off in (0.0, -fhw, fhw):
-						ox = lx * off; oz = lz * off
-						self.native.native_collide_segment(
-							sid, fx + ox, fy + 0.85, fz + oz,
-							nx_e + ox, fy + 0.85, nz_e + oz,
-							128, 70, cbuf)
-						if float(cbuf[0]) == 1.0 and float(cbuf[5]) < 0.70:
-							return (False, end_y, mid_y, float(cbuf[9]), -1, ly, ry)
-				# 4) Two-segment slope-following sweep at lower chassis height (+0.52m) with skip_flags=136 (non-terrain solids ONLY)
-				#    across 5 lateral hull lanes (0.0, +-0.5*fhw, +-fhw) so 1.2m concrete dragon's teeth pyramids ("ёжики"),
-				#    boulders, rocks, train car undercarriages, and ruined foundations on uphill/downhill slopes NEVER slip under or between rays!
-				mid_d_s = flook * 0.5
-				mx = fx + s * mid_d_s; mz = fz + c * mid_d_s
-				ex = fx + s * flook; ez = fz + c * flook
-				y0_low = fy + 0.52
-				y_mid_low = mid_y + 0.52
-				y1_low = end_y + 0.52
-				hhw = fhw * 0.5
-				for off in (0.0, -hhw, hhw, -fhw, fhw):
-					ox = lx * off; oz = lz * off
-					self.native.native_collide_segment(
-						sid, fx + ox, y0_low, fz + oz,
-						mx + ox, y_mid_low, mz + oz,
-						136, 0, cbuf)
-					if float(cbuf[0]) == 1.0:
-						h_ny = float(cbuf[5])
-						h_mk = int(cbuf[7])
-						if h_ny < 0.78 or (71 <= h_mk <= 130):
-							return (False, end_y, mid_y, float(cbuf[9]), (h_mk if h_mk > 0 else 1), ly, ry)
-					if off in (0.0, -fhw, fhw):
-						self.native.native_collide_segment(
-							sid, mx + ox, y_mid_low, mz + oz,
-							ex + ox, y1_low, ez + oz,
-							136, 0, cbuf)
-						if float(cbuf[0]) == 1.0:
-							h_ny = float(cbuf[5])
-							h_mk = int(cbuf[7])
-							if h_ny < 0.78 or (71 <= h_mk <= 130):
-								return (False, end_y, mid_y, mid_d_s + float(cbuf[9]), (h_mk if h_mk > 0 else 1), ly, ry)
-			return (code > 0.5, end_y, mid_y, hit_d, hit_mat, ly, ry)
+			return (
+				code > 0.5,
+				float(ebuf[1]), float(ebuf[2]),
+				float(ebuf[3]), int(ebuf[4]),
+				float(ebuf[5]), float(ebuf[6]))
 		except Exception:
 			return None
 

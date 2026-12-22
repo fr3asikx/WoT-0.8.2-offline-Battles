@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Additional map tactical definitions for offline/LAN bot AI."""
+"""Additional map tactical definitions for offline/NET bot AI."""
 
 
 def _route(route_id, kind, capacity, weight, waypoints):

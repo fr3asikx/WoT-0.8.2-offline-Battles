@@ -1,0 +1,9 @@
+{
+  "title": {"en": "Tiger ace 1943: five Tigers hold the line", "ru": "Ас на «Тигре» 1943: пять «Тигров» держат оборону"},
+  "description": {"en": "You and four Tigers against twelve T-34. Best played in a Tiger.", "ru": "Вы и четыре «Тигра» против двенадцати Т-34. Лучше всего на «Тигре»."},
+  "map": "05_prohorovka",
+  "gameplay": "ctf",
+  "reward_factor": 1.5,
+  "allies": ["germany:PzVI", "germany:PzVI", "germany:PzVI", "germany:PzVI"],
+  "enemies": ["ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34"]
+}

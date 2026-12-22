@@ -1,11 +1,17 @@
-# World of Tanks 0.8.2 — Offline Battles 2.0
+# World of Tanks 0.8.2 — Offline Battles 2.2
 
 🇺🇸EN:
-**Offline Battles 2.0** is a major update to the standalone offline modification for **World of Tanks 0.8.2** ([fr3asikx/WoT-0.8.2-offline-Battles](https://github.com/fr3asikx/WoT-0.8.2-offline-Battles)). Play full 15v15 battles against tactical AI bots and enjoy the complete 0.8.2 garage experience locally on your PC without an internet connection or external server.
+**Offline Battles 2.2** is a major update to the standalone offline modification for **World of Tanks 0.8.2** ([fr3asikx/WoT-0.8.2-offline-Battles](https://github.com/fr3asikx/WoT-0.8.2-offline-Battles)). Play full 15v15 battles against tactical AI bots and enjoy the complete 0.8.2 garage experience locally on your PC without an internet connection or external server.
 
-**DOWNLOAD RELEASE FROM HERE (СКАЧАТЬ ГОТОВЫЙ БИЛД ЗДЕСЬ): https://github.com/fr3asikx/WoT-0.8.2-offline-Battles/releases/tag/release**
+**DOWNLOAD RELEASE FROM HERE (СКАЧАТЬ ГОТОВЫЙ БИЛД ЗДЕСЬ): https://github.com/fr3asikx/WoT-0.8.2-offline-Battles/releases/latest**
 
-## Key Features in 2.0
+## New in 2.2
+
+* **Career mode**: The login page offers two servers. `W.o.T OB2.0 CBT` is the sandbox, where everything is unlocked as before. On `W.o.T OB2.0 Career` you start with the five regular tier 1 tanks, 6,000 credits and 500 gold, and work your way up: research with experience, buy with credits, train your crew in battle and pay for ammunition, consumables and repairs. The career has its own save and never touches your sandbox save.
+* **Launcher and match options**: see [below](#launcher-and-match-options).
+* All changes are listed in [PATCHNOTES.txt](PATCHNOTES.txt).
+
+## Key Features
 
 * **Full Offline Garage & Progression**: Buy, sell, and research vehicles across all 6 nations of patch 0.8.2, mount modules, equipment, consumables, and camouflage, train crew members, and track service record statistics and medals with persistent local profiles.
 * **Map & team selection in the hangar** Buttons next to the Battle! button let you pick any of the 33 classic maps, switch between Standard Battle / Assault / Encounter, and cycle team size — *15×15, 12×12, 10×10, 7×7, 5×5, 3×3, 1×1*.
@@ -24,10 +30,33 @@
 ### Installation
 
 1. Get a clean **World of Tanks 0.8.2** client (available at [wot-offline.com](https://dl.wot-offline.com/World-of-tanks-pre1.0/0.8.02)).
-2. Download `Offline_Battles_2.0_release.zip` from the **Releases** page.
-3. Extract into your WoT folder 'res_mods'.
-4. Run `WorldOfTanks.exe`, enter any nickname on the login screen, and click **Login**.
+2. Download `Offline_Battles_2.2.zip` from the **Releases** page.
+3. Extract it into the game folder, so that `Offline_Launcher.bat` ends up next to `WorldOfTanks.exe`. Do not extract it into `res_mods`. When updating, replace the old files; your saves are kept.
+4. Run `WorldOfTanks.exe`, enter any nickname on the login screen, pick a server (sandbox or career), and click **Login**.
 5. Use the buttons next to **Battle!** in the garage header to select a map, mode, and team size, then go fight.
+
+### Launcher and match options
+
+Extract the archive into the game folder so that `Offline_Launcher.bat` and the `offhangar_launcher` folder sit next to `WorldOfTanks.exe`, then start `Offline_Launcher.bat` (Windows 8.1 or newer). Everything is chosen from drop-down lists and saved to `offhangar_user\config.json`; the same keys can be edited by hand.
+
+| In the launcher | Key in `offhangar_user\config.json` | Values (default first) |
+| --- | --- | --- |
+| Scenario | `battle_preset` | `""`, or the file name of a scenario in `presets\` |
+| Map / Mode | `force_map` / `force_gameplay` | `""` = random, `02_malinovka`… / `ctf`, `domination`, `assault` |
+| Your team / Enemy team | `team_size_allies` / `team_size_enemies` | `0` = the garage button, `1`–`15` (your tank counts as an ally) |
+| Skill of allied / enemy bots | `bot_difficulty_allies` / `bot_difficulty_enemies` | `hard`, `medium`, `easy`, `mixed` |
+| Experience / Credits per battle | `economy_xp_factor` / `economy_credits_factor` | `1.0`; `0.5` hardcore … `5.0` sandbox |
+| Countdown before the battle | `prebattle_countdown_seconds` | `20.0` |
+| Bots carry clan tags | `bot_clan_tags` | `false` |
+| Test tools | `trainer_mode` | `false` |
+
+* **Scenarios** fix the map, the mode and the vehicles of both sides, can give one bot multiplied hit points (a boss) and pay a bonus for a win. Seven are included (Prokhorovka 1943, a 21 000 HP Maus raid, one tank against fifteen MS-1 …). To write your own, copy a file in `res_mods\0.8.2\scripts\client\gui\mods\offhangar\presets\`.
+* **Bot skill**: `easy` and `medium` bots aim worse, reload slower, see less and skip the advanced tactics. These two levels were switched off in 2.0 and are not balanced yet.
+* **Chat commands in battle**: `/restart_ai` rebuilds the bot planner when a bot is stuck or spinning. With test tools on: `/heal` (also F7), `/hp N [enemies|allies|all]`, `/kill [enemies|allies|all]`, `/god on|off`, `/modules on|off`.
+* **Maintenance buttons**: *Check for updates* downloads the newest release from this repository, checks its checksum and installs it; *Create backup* / *Verify files* record checksums of the game files and restore damaged mod files from a local copy; *Factory reset* returns the settings to the defaults and `res_mods` to a clean copy of the mod. Old files are moved to `offhangar_backup\`, never deleted; your profile and statistics are kept.
+* LAN play is not available: the server part was never published.
+
+For maintainers: `python tests/test_match_options.py` (any Python), `python tests/sim_bot_planner.py` (Python 2.7) and `launcher\offhangar_launcher\launcher.ps1 -SelfTest` run without the game. `tools\make_release.ps1 -BaseZip <published release zip> -OutZip <new zip>` builds an installable archive from this repository. A release zip must have `res_mods\` at its top level, otherwise the launcher's updater refuses it.
 
 ### Credits
 
@@ -62,13 +91,21 @@ This project is a non-commercial modification for the classic version of World o
 
 ## 🇷🇺 RU
 
-**Offline Battles 2.0 (release)** — масштабное обновление оффлайн-мода для классического клиента **World of Tanks 0.8.2** (на базе [fr3asikx/WoT-0.8.2-offline-Battles](https://github.com/fr3asikx/WoT-0.8.2-offline-Battles)).
+**Offline Battles 2.2** — масштабное обновление оффлайн-мода для классического клиента **World of Tanks 0.8.2** (на базе [fr3asikx/WoT-0.8.2-offline-Battles](https://github.com/fr3asikx/WoT-0.8.2-offline-Battles)).
 
 Полноценные бои 15×15 с тактическими ботами, рабочий ангар с прогрессией и сохранениями профиля — всё без интернета и стороннего сервера.
 
 ---
 
-### Что в версии 2.0
+### Новое в версии 2.2
+
+* **Режим карьеры** На экране входа теперь два сервера. `W.o.T OB2.0 CBT` — песочница, где всё открыто, как и раньше. На `W.o.T OB2.0 Career` вы начинаете с пяти обычных танков I уровня, 6 000 кредитов и 500 золота и развиваетесь сами: исследуете технику за опыт, покупаете за кредиты, обучаете экипаж в боях и платите за снаряды, снаряжение и ремонт. У карьеры отдельное сохранение, сохранение песочницы она не затрагивает.
+* **Лаунчер и настройки боя** — описание ниже.
+* Полный список изменений (на английском): [PATCHNOTES.txt](PATCHNOTES.txt).
+
+---
+
+### Основные возможности
 
 * **Полноценный оффлайн-ангар** Покупка и продажа техники всех 6 наций патча 0.8.2, исследование веток и модулей, установка оборудования, снаряжения, камуфляжей. Обучение экипажа, казарма, склад, достижения и статистика — всё сохраняется локально между сессиями.
 
@@ -99,10 +136,33 @@ This project is a non-commercial modification for the classic version of World o
 ### Установка и запуск
 
 1. Скачайте чистый клиент **World of Tanks 0.8.2** (например, с [wot-offline.com](https://dl.wot-offline.com/World-of-tanks-pre1.0/0.8.02)).
-2. Скачайте `Offline_Battles_2.0_release.zip` из раздела **Releases**.
-3. Распакуйте архив в корневую папку игры WoT `res_mods` из архива.
-4. Запустите `WorldOfTanks.exe`, введите любой никнейм и нажмите **«Войти»**.
+2. Скачайте `Offline_Battles_2.2.zip` из раздела **Releases**.
+3. Распакуйте архив в корневую папку игры, чтобы `Offline_Launcher.bat` лежал рядом с `WorldOfTanks.exe`. Не распаковывайте его в `res_mods`. При обновлении замените старые файлы, сохранения останутся.
+4. Запустите `WorldOfTanks.exe`, введите любой никнейм, выберите сервер (песочница или карьера) и нажмите **«Войти»**.
 5. Кнопками рядом с **«В бой!»** выберите карту, режим и формат команды — и в бой.
+
+---
+
+### Лаунчер и настройки боя
+
+Распакуйте архив в папку игры так, чтобы `Offline_Launcher.bat` и папка `offhangar_launcher` лежали рядом с `WorldOfTanks.exe`, и запустите `Offline_Launcher.bat` (Windows 8.1 и новее). Всё выбирается из выпадающих списков и сохраняется в `offhangar_user\config.json`; те же ключи можно править вручную.
+
+| В лаунчере | Ключ в `offhangar_user\config.json` | Значения (первое — по умолчанию) |
+| --- | --- | --- |
+| Сценарий | `battle_preset` | `""` или имя файла сценария из `presets\` |
+| Карта / Режим | `force_map` / `force_gameplay` | `""` = случайно, `02_malinovka`… / `ctf`, `domination`, `assault` |
+| Ваша команда / Команда противника | `team_size_allies` / `team_size_enemies` | `0` = кнопка в ангаре, `1`–`15` (ваш танк входит в союзников) |
+| Уровень союзных ботов / ботов противника | `bot_difficulty_allies` / `bot_difficulty_enemies` | `hard`, `medium`, `easy`, `mixed` |
+| Опыт / Кредиты за бой | `economy_xp_factor` / `economy_credits_factor` | `1.0`; `0.5` хардкор … `5.0` песочница |
+| Отсчёт перед боем | `prebattle_countdown_seconds` | `20.0` |
+| Клановые теги у ботов | `bot_clan_tags` | `false` |
+| Инструменты для тестов | `trainer_mode` | `false` |
+
+* **Сценарии** задают карту, режим и технику обеих сторон, могут дать одному боту умноженную прочность (босс) и платят бонус за победу. В комплекте семь (Прохоровка 1943, рейд на «Маус» с 21 000 HP, один танк против пятнадцати МС-1 …). Свой сценарий — копия файла из `res_mods\0.8.2\scripts\client\gui\mods\offhangar\presets\`.
+* **Уровень ботов**: боты `easy` и `medium` хуже целятся, дольше перезаряжаются, меньше видят и не используют сложные тактики. Эти два уровня были отключены в 2.0 и пока не сбалансированы.
+* **Команды чата в бою**: `/restart_ai` перезапускает планировщик ботов, если бот застрял или крутится на месте. С инструментами для тестов: `/heal` (также F7), `/hp N [enemies|allies|all]`, `/kill [enemies|allies|all]`, `/god on|off`, `/modules on|off`.
+* **Кнопки обслуживания**: «Проверить обновления» скачивает последний релиз из этого репозитория, сверяет контрольную сумму и устанавливает его; «Создать резервную копию» / «Проверить файлы» записывают контрольные суммы файлов игры и восстанавливают повреждённые файлы мода из локальной копии; «Сброс до завода» возвращает настройки по умолчанию и чистую копию мода в `res_mods`. Старые файлы переносятся в `offhangar_backup\` и не удаляются; профиль и статистика сохраняются.
+* Игры по локальной сети нет: серверная часть не была опубликована.
 
 ---
 

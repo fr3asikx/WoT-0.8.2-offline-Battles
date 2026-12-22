@@ -1,0 +1,9 @@
+{
+  "title": {"en": "Prokhorovka 1943: T-34s against Tigers", "ru": "Прохоровка 1943: Т-34 против «Тигров»"},
+  "description": {"en": "You and nine T-34 against five Tigers. Best played in a T-34.", "ru": "Вы и девять Т-34 против пяти «Тигров». Лучше всего на Т-34."},
+  "map": "05_prohorovka",
+  "gameplay": "ctf",
+  "reward_factor": 1.5,
+  "allies": ["ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34", "ussr:T-34"],
+  "enemies": ["germany:PzVI", "germany:PzVI", "germany:PzVI", "germany:PzVI", "germany:PzVI"]
+}

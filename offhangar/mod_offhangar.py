@@ -1711,6 +1711,9 @@ def _apply_cbt_hosts(*a, **kw):
 		g_preDefinedHosts.autodetect = lambda: False
 		g_preDefinedHosts.resetPing = lambda: None
 		g_preDefinedHosts.ping = lambda *args, **kwargs: None
+		# second server entry: career mode (core/career.py)
+		from gui.mods.offhangar import career as _career_hosts
+		_career_hosts.add_host(g_preDefinedHosts)
 	except Exception:
 		try:
 			g_preDefinedHosts._hosts[:] = [g_preDefinedHosts._makeHostItem(OFFLINE_SERVER_ADDRESS, 'Offline Battles 2.0', 'Offline Battles 2.0')]
@@ -2154,6 +2157,9 @@ if Login is not None and hasattr(Login, 'onLogin'):
 				LOG_NOTE('Offline Battles 2.0 login rejected user=%r: %s' % (user, msg_u.encode('utf-8') if isinstance(msg_u, unicode) else str(msg_u)))
 				return
 			_nick = str(prof.get('nickname') or 'Player')
+			# the server picked in the login screen decides: career save or the normal one
+			from gui.mods.offhangar import career as _career_login
+			_career_login.select_at_login(host, prof.get('state_file'))
 			LOG_NOTE('Offline Battles 2.0: authenticated nick=%s dbid=%s new=%s remember=%s' % (
 				_nick, str(prof.get('dbid')), str(prof.get('is_new_profile')), str(_rem_pwd)))
 			# Persist clean player nickname & rememberPwd into Settings.KEY_LOGIN_INFO so preferences.xml remembers it
@@ -2407,10 +2413,18 @@ def _offh_patch_techtree():
 		_inv_item_cls = getattr(_tt_ci, '_InventoryItem', None)
 		if _inv_item_cls is not None and not getattr(_inv_item_cls, '_offh_invid_patched', False):
 			_orig_ii_init = _inv_item_cls.__init__
-			def _safe_ii_init(self, itemTypeIdx, id=None, *a, **kw):
-				_orig_ii_init(self, itemTypeIdx, id, *a, **kw)
+			def _safe_ii_init(self, *a, **kw):
+				try:
+					_orig_ii_init(self, *a, **kw)
+				except TypeError:
+					try:
+						_orig_ii_init(self, *(a or (0, -1)))
+					except Exception:
+						pass
+				if not hasattr(self, 'id'):
+					self.id = kw.get('id', a[1] if len(a) > 1 else -1)
 				if not hasattr(self, 'inventoryId'):
-					self.inventoryId = self.id
+					self.inventoryId = getattr(self, 'id', -1)
 			_inv_item_cls.__init__ = _safe_ii_init
 			_inv_item_cls._offh_invid_patched = True
 		_inv_veh_cls = getattr(_tt_ci, 'InventoryVehicle', None)
@@ -2433,8 +2447,13 @@ def _offh_patch_techtree():
 				res = _orig_getInvItem(self, itemCD)
 				if res is None:
 					try:
-						if hasattr(self, '_rootCD') and itemCD == self._rootCD:
-							return self.getRootItem()
+						# A tank that is not in the garage stays None: the stock page reads
+						# .inventoryId / .lock of whatever it gets, and a stand-in has neither
+						# (the research page died on load in a career). Only modules get the
+						# stand-in, for the .pack() calls.
+						from items import getTypeOfCompactDescr, ITEM_TYPE_INDICES
+						if getTypeOfCompactDescr(itemCD) == ITEM_TYPE_INDICES['vehicle']:
+							return None
 						return self.getItem(itemCD)
 					except Exception:
 						return None
@@ -2521,10 +2540,10 @@ def Account_onBecomePlayer(baseFunc, baseSelf):
 			except Exception:
 				pass
 			def _worker_launch(retries=30):
-				_worker_diag('Worker checking LAN status (retries=%d)' % retries)
+				_worker_diag('Worker checking NET status (retries=%d)' % retries)
 				net_client = getattr(baseSelf, '_offhangar_network_client', None)
 				if net_client is not None and getattr(net_client, 'ready', False):
-					_worker_diag('Worker LAN client is ready and connected!')
+					_worker_diag('Worker NET client is ready and connected!')
 					return
 				if net_client is None or not net_client.running:
 					_worker_diag('Executing start_offline_random_from_hangar in worker')
@@ -3063,11 +3082,26 @@ _install_windows_manager_guards()
 try:
 	if hasattr(connectionManager, 'disconnect'):
 		_orig_cm_disc = connectionManager.disconnect
+		_orig_cm_conn = connectionManager.connect
+		_cbt_connecting = [False]
+		def _cbt_cm_connect(*args, **kwargs):
+			_cbt_connecting[0] = True
+			connectionManager.offh_logged_out = False
+			try:
+				return _orig_cm_conn(*args, **kwargs)
+			finally:
+				_cbt_connecting[0] = False
 		def _cbt_cm_disconnect(*args, **kwargs):
 			try:
 				_orig_cm_disc(*args, **kwargs)
 			except Exception:
 				pass
+			if _cbt_connecting[0]:
+				# connect() starts with self.disconnect(), which is no log out. Showing the
+				# login page after it threw the player back there on every login of a game
+				# session but the first.
+				return
+			connectionManager.offh_logged_out = True  # read by _offh_hangar_iface_check
 			try:
 				from gui import WindowsManager
 				wm = getattr(WindowsManager, 'g_windowsManager', None)
@@ -3075,6 +3109,7 @@ try:
 					BigWorld.callback(0.05, wm.showLogin)
 			except Exception:
 				pass
+		connectionManager.connect = _cbt_cm_connect
 		connectionManager.disconnect = _cbt_cm_disconnect
 except Exception:
 	pass

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Terrain-aware hierarchical navigation for offline/LAN bots.
+"""Terrain-aware hierarchical navigation for offline/NET bots.
 
 Strategic map annotations decide where a vehicle should fight. This module
 connects those sparse anchors with a low-resolution A* path, while the battle
@@ -15,7 +15,7 @@ from array import array
 
 
 SQRT_TWO = math.sqrt(2.0)
-BAKED_FATAL_HAZARDS = 1 | 2
+BAKED_FATAL_HAZARDS = 1
 BAKED_SHALLOW_WATER = 4
 BAKED_SHALLOW_WATER_PENALTY = 0.65
 
@@ -85,6 +85,8 @@ class TerrainGrid(object):
 		self._edge_cache = {}
 		self._segment_cache = {}
 		self._failed_edges = {}
+		self.dynamic_wreck_cells = {}
+		self.dynamic_wrecks = {}
 
 	def _install_baked_graph(self, graph):
 		if (graph.get('format') != 'offhangar-navgraph' or
@@ -167,7 +169,15 @@ class TerrainGrid(object):
 		bridge_cells = getattr(self, '_baked_bridge_cells', None)
 		hazard_near_one = bytearray(count)
 		hazard_near_two = bytearray(count)
+		wall_near_one = bytearray(count)
 		for index in range(count):
+			if not valid[index]:
+				wx_i = index % width
+				wz_i = index // width
+				for _nz in range(max(0, wz_i - 1), min(height, wz_i + 2)):
+					_nb = _nz * width
+					for _nx in range(max(0, wx_i - 1), min(width, wx_i + 2)):
+						wall_near_one[_nb + _nx] = 1
 			if not (int(self._baked_hazards[index]) & 1):
 				continue
 			water_h = self._baked_heights[index]
@@ -217,17 +227,20 @@ class TerrainGrid(object):
 				delta_y = (float(self._baked_heights[next_index]) / 1000.0 -
 				           current_y)
 				slope = abs(delta_y) / max(run, 0.1)
-				slope_ratio = slope / max(0.05, self._baked_max_grade)
-				slope_cost = run * slope_ratio * slope_ratio * 7.5
-				if delta_y < 0.0:
-					slope_cost *= (1.45 if hazard_near_one[next_index] else 1.20)
+				if slope > max(0.38, float(self._baked_max_grade or 0.44)) and not (bridge_cells is not None and bridge_cells[next_index]):
+					continue
+				slope_cost = abs(delta_y) * 1.5
+				if slope > 0.28:
+					slope_cost += run * (slope - 0.28) * 6.0
 				hazard_cost = 0.0
 				if int(self._baked_hazards[next_index]) & BAKED_SHALLOW_WATER:
 					hazard_cost += self.cell_size * 0.65
 				if hazard_near_one[next_index]:
-					hazard_cost += self.cell_size * 3.5
+					hazard_cost += self.cell_size * 2.4
 				elif hazard_near_two[next_index]:
-					hazard_cost += self.cell_size * 1.0
+					hazard_cost += self.cell_size * 0.6
+				if wall_near_one[next_index] and not (bridge_cells is not None and bridge_cells[next_index]):
+					hazard_cost += self.cell_size * 0.85
 				if self._mesh3d_flags and self._mesh3d_width > 0 and self._mesh3d_step > 0.0:
 					_nwx = self._baked_origin[0] + next_x * self.cell_size
 					_nwz = self._baked_origin[1] + next_z * self.cell_size
@@ -540,13 +553,7 @@ class TerrainGrid(object):
 		lat_z = -sine
 		sh = max(0.85, min(1.30, float(half_width) * 0.65))
 		max_d = max(5.5, min(14.0, float(lookahead)))
-		# Fast O(1) check against cached local 3D solid OBBs (zero set allocations, zero grid marching)
-		try:
-			from gui.mods.offhangar.ai import bot_subengine as _bsub_nav
-			if _bsub_nav.fast_heading_obb_blocked(sx, start_y, sz, sine, cosine, min(max_d, 8.0), sh * 0.80):
-				return None
-		except Exception:
-			pass
+
 		cost = 0.0
 		prev_y = start_y
 		prev_d = 0.0
@@ -568,6 +575,11 @@ class TerrainGrid(object):
 					return None
 				cost += 2.6
 				continue
+			if self.dynamic_wreck_cells and idx in self.dynamic_wreck_cells:
+				w_pen = self.dynamic_wreck_cells[idx]
+				if w_pen >= 200.0 and d_step <= 8.5:
+					return None
+				cost += w_pen * 0.045
 			cell_y = float(heights[idx]) * 0.001 if heights[idx] is not None else prev_y
 			run = max(1.0, d_step - prev_d)
 			signed_slope = (cell_y - prev_y) / run
@@ -739,16 +751,26 @@ class TerrainGrid(object):
 			return False
 		scx = int(math.floor((ex - ox) / size + 0.5))
 		scz = int(math.floor((ez - oz) / size + 0.5))
-		s_hm = heights[scz * w + scx] if (0 <= scx < w and 0 <= scz < h) else None
-		ey = (float(s_hm) * 0.001 if s_hm is not None else float(eye[1])) + 2.2
 		tcx = int(math.floor((tx - ox) / size + 0.5))
 		tcz = int(math.floor((tz - oz) / size + 0.5))
+		_mc = getattr(self, '_mtn_blk_cell_cache', None)
+		if _mc is None:
+			_mc = {}
+			self._mtn_blk_cell_cache = _mc
+		_mkey = (scx, scz, tcx, tcz)
+		if _mkey in _mc:
+			return _mc[_mkey]
+		if len(_mc) > 2048:
+			_mc.clear()
+		s_hm = heights[scz * w + scx] if (0 <= scx < w and 0 <= scz < h) else None
+		ey = (float(s_hm) * 0.001 if s_hm is not None else float(eye[1])) + 2.2
 		t_hm = heights[tcz * w + tcx] if (0 <= tcx < w and 0 <= tcz < h) else None
 		ty = (float(t_hm) * 0.001 if t_hm is not None else float(target[1])) + 1.8
 		steps = max(3, int(math.ceil(length / (size * 0.85))))
-		skip = min(3.0, length * 0.12)
-		mtn_hits = 0
-		req_hits = 2 if length <= 75.0 else 3
+		skip = min(2.5, length * 0.10)
+		valid = getattr(self, '_baked_valid', None)
+		prev_hm_m = float(s_hm) * 0.001 if s_hm is not None else float(eye[1])
+		step_run = max(0.5, length / float(steps))
 		for i in range(1, steps):
 			t = float(i) / steps
 			d = t * length
@@ -764,16 +786,21 @@ class TerrainGrid(object):
 			hz = int(hazards[idx])
 			ray_y = ey + (ty - ey) * t
 			if hm is None:
-				# Non-water cells with hm is None are solid buildings, rocks, or cliffs
 				if not (hz & 1):
-					mtn_hits += 1
-					if mtn_hits >= 1:
-						return True
+					if d < 5.5 or (length - d) < 5.5:
+						continue
+					mh = self.mesh3d_height(x, z)
+					if mh is not None and mh <= ray_y - 0.15:
+						continue
+					_mc[_mkey] = True
+					return True
 			else:
-				if float(hm) * 0.001 > ray_y + 0.45:
-					mtn_hits += 1
-					if mtn_hits >= req_hits:
-						return True
+				cur_hm_m = float(hm) * 0.001
+				prev_hm_m = cur_hm_m
+				if cur_hm_m > ray_y + 0.45:
+					_mc[_mkey] = True
+					return True
+		_mc[_mkey] = False
 		return False
 
 	def is_chord_impassable(self, start, target):
@@ -791,12 +818,11 @@ class TerrainGrid(object):
 		length = math.sqrt(dx * dx + dz * dz)
 		if length < 3.0:
 			return False
-		# Check 3D slope grade (tank climbing limit ~ 21 deg / 0.38)
 		dy = abs(float(target[1]) - float(start[1]))
-		if dy / max(0.5, length) > 0.44:
+		if dy / max(0.5, length) > 0.40:
 			return True
 		if length < 10.0:
-			if self.segment_has_baked_hazard(start, target, BAKED_FATAL_HAZARDS) or self._segment_near_baked_hazard(start, target):
+			if self.segment_has_baked_hazard(start, target, BAKED_FATAL_HAZARDS):
 				return True
 			return not self.segment_clear(start, target)
 		scx = int(math.floor((ex - ox) / size + 0.5))
@@ -811,6 +837,9 @@ class TerrainGrid(object):
 		skip = min(3.0, length * 0.12)
 		mtn_hits = 0
 		water_hits = 0
+		steep_hits = 0
+		prev_hm_m = float(s_hm) * 0.001 if s_hm is not None else float(start[1])
+		step_run = max(0.5, length / float(steps))
 		req_hits = 2 if length <= 75.0 else 3
 		for i in range(1, steps):
 			t = float(i) / steps
@@ -840,10 +869,10 @@ class TerrainGrid(object):
 					water_hits += 1
 					if water_hits >= 1:
 						return True
-				if (hz & 2) or (valid and not valid[idx]) or (float(hm) * 0.001 > ray_y + 1.8):
-					mtn_hits += 1
-					if mtn_hits >= req_hits:
-						return True
+				cur_hm_m = float(hm) * 0.001
+				prev_hm_m = cur_hm_m
+				if (hz & 2) or (valid and not valid[idx]) or (cur_hm_m > max(ey, ty) + 2.5):
+					return True
 		return False
 
 	def find_cover(self, position, threats, max_radius=30.0, min_radius=6.0,
@@ -1186,6 +1215,70 @@ class TerrainGrid(object):
 			alive.sort(key=lambda item: item[1][0], reverse=True)
 			self._failed_edges = dict(alive[:384])
 
+	def update_dynamic_wrecks(self, driver_frame, navigator=None):
+		"""Register dead tank wrecks in the 3D navigation grid and invalidate cached A* paths crossing new wrecks."""
+		if not self.prebaked or not isinstance(driver_frame, dict):
+			return
+		new_wrecks = {}
+		for eid, body in driver_frame.items():
+			if isinstance(body, dict) and body.get('is_wreck', False):
+				pos = body.get('position')
+				if pos is not None and len(pos) >= 3:
+					wx, wy, wz = float(pos[0]), float(pos[1]), float(pos[2])
+					wyaw = float(body.get('yaw', 0.0) or 0.0)
+					hw = max(1.65, float(body.get('half_width', 1.75) or 1.75))
+					hl = max(3.10, float(body.get('half_length', 3.45) or 3.45))
+					new_wrecks[eid] = (round(wx, 1), round(wy, 1), round(wz, 1), round(wyaw, 2), round(hw, 2), round(hl, 2))
+		if new_wrecks == self.dynamic_wrecks:
+			return
+		added_wrecks = [v for k, v in new_wrecks.items() if k not in self.dynamic_wrecks]
+		self.dynamic_wrecks = new_wrecks
+		w_cells = {}
+		ox, oz = self._baked_origin
+		cs = self.cell_size
+		w = self._baked_width
+		h = self._baked_height
+		for wx, wy, wz, wyaw, hw, hl in new_wrecks.values():
+			ca = math.cos(wyaw)
+			sa = math.sin(wyaw)
+			rad = math.hypot(hw + 2.6, hl + 2.6)
+			gx0 = max(0, int(math.floor((wx - rad - ox) / cs)))
+			gx1 = min(w - 1, int(math.ceil((wx + rad - ox) / cs)))
+			gz0 = max(0, int(math.floor((wz - rad - oz) / cs)))
+			gz1 = min(h - 1, int(math.ceil((wz + rad - oz) / cs)))
+			for gz in range(gz0, gz1 + 1):
+				cz = oz + gz * cs
+				for gx in range(gx0, gx1 + 1):
+					cx = ox + gx * cs
+					dx = cx - wx
+					dz = cz - wz
+					lx = dx * ca - dz * sa
+					lz = dx * sa + dz * ca
+					idx = gz * w + gx
+					if abs(lx) <= hw + 1.05 and abs(lz) <= hl + 1.05:
+						w_cells[idx] = 360.0
+					elif abs(lx) <= hw + 2.50 and abs(lz) <= hl + 2.50:
+						if w_cells.get(idx, 0.0) < 85.0:
+							w_cells[idx] = 85.0
+		self.dynamic_wreck_cells = w_cells
+		if hasattr(self, '_trace_cache') and isinstance(self._trace_cache, dict):
+			self._trace_cache.clear()
+		if navigator is not None and added_wrecks and hasattr(navigator, 'paths'):
+			for p_key, path in list(navigator.paths.items()):
+				if not path:
+					continue
+				hit_w = False
+				for pt in path:
+					px, pz = float(pt[0]), float(pt[2])
+					for wx, wy, wz, _, _, _ in added_wrecks:
+						if (px - wx) ** 2 + (pz - wz) ** 2 <= 64.0:
+							hit_w = True
+							break
+					if hit_w:
+						break
+				if hit_w:
+					navigator.paths.pop(p_key, None)
+
 	def _failed_edge_penalty(self, first_cell, second_cell, now):
 		key = tuple(sorted((first_cell, second_cell)))
 		value = self._failed_edges.get(key)
@@ -1300,6 +1393,11 @@ class TerrainGrid(object):
 		return True
 
 	def path_has_penalty(self, path, now):
+		if self.dynamic_wreck_cells and len(path) >= 2:
+			for pt in path[1:-1]:
+				c_idx = self._baked_flat_index(self.cell_for(pt))
+				if c_idx is not None and self.dynamic_wreck_cells.get(c_idx, 0.0) >= 200.0:
+					return True
 		if not self._failed_edges:
 			return False
 		for index in range(len(path) - 1):
@@ -1340,12 +1438,18 @@ class TerrainGrid(object):
 			if len(cells) == 1:
 				return True
 			max_y = max(float(start[1]), float(end[1]))
+			w_cells = self.dynamic_wreck_cells
+			end_cell = cells[-1]
 			for old_cell, cell in zip(cells, cells[1:]):
 				h_edge = self._baked_edge_height(old_cell, cell)
 				if h_edge is None:
 					return False
 				if h_edge > max_y + 2.4:
 					return False
+				if w_cells and cell != end_cell:
+					c_idx = cell[1] * self._baked_width + cell[0]
+					if w_cells.get(c_idx, 0.0) >= 200.0:
+						return False
 			return True
 		start_key = self._point_key(start)
 		end_key = self._point_key(end)
@@ -1393,43 +1497,11 @@ class TerrainGrid(object):
 	@staticmethod
 	def shortcut_preserves_climb_approach(path, start_index, end_index,
 			minimum_grade=0.10, minimum_turn=0.30):
-		"""Keep the setup point before a steep path changes direction.
-
-		A collision-free chord is not always a controllable tank manoeuvre.  If a
-		climb begins immediately after a bend, skipping the bend point makes the
-		hull meet the slope diagonally and waste several recovery cycles.  Ordinary
-		flat corners and straight climbs remain eligible for smoothing.
-		"""
 		if end_index - start_index < 2:
 			return True
 		chord_run = _distance_2d(path[start_index], path[end_index])
-		if chord_run > 0.5 and abs(float(path[end_index][1]) - float(path[start_index][1])) / chord_run > 0.44:
+		if chord_run > 0.5 and abs(float(path[end_index][1]) - float(path[start_index][1])) / chord_run > 0.38:
 			return False
-		for index in range(start_index + 1, end_index):
-			before = path[index - 1]
-			pivot = path[index]
-			after = path[index + 1]
-			out_dx = float(after[0]) - float(pivot[0])
-			out_dz = float(after[2]) - float(pivot[2])
-			out_run = math.sqrt(out_dx * out_dx + out_dz * out_dz)
-			if out_run <= 0.1:
-				continue
-			grade = abs(float(after[1]) - float(pivot[1])) / out_run
-			if grade <= float(minimum_grade):
-				continue
-			in_dx = float(pivot[0]) - float(before[0])
-			in_dz = float(pivot[2]) - float(before[2])
-			if abs(in_dx) + abs(in_dz) <= 0.1:
-				continue
-			incoming = math.atan2(in_dx, in_dz)
-			outgoing = math.atan2(out_dx, out_dz)
-			turn = outgoing - incoming
-			while turn > math.pi:
-				turn -= math.pi * 2.0
-			while turn < -math.pi:
-				turn += math.pi * 2.0
-			if abs(turn) > float(minimum_turn):
-				return False
 		return True
 
 	def _edge(self, cell, height, next_cell):
@@ -1529,6 +1601,8 @@ class TerrainGrid(object):
 						(self.prebaked and (
 							self.baked_hazard_near(candidate, 1) or
 							self._segment_near_baked_hazard(current, candidate))) or
+						self.is_mountain_blocked(current, candidate) or
+						self.is_chord_impassable(current, candidate) or
 						not self.segment_clear(current, candidate)):
 					continue
 				cell = self.cell_for(candidate)
@@ -1565,7 +1639,7 @@ class TerrainGrid(object):
 				return t_cache[ck]
 			if len(t_cache) > 256:
 				t_cache.clear()
-			res = self.plan(start, goal, None, 2400, 0.0)
+			res = self.plan(start, goal, None, 4800, 0.0)
 			if res and len(res) >= 2:
 				pts = tuple(res[1:1 + int(max_points)])
 			else:
@@ -1659,6 +1733,9 @@ class TerrainGrid(object):
 				next_z = current_z + neighbour[1]
 				new_cost = (base_cost +
 				            self._baked_edge_costs[current * 8 + direction_index])
+				if self.dynamic_wreck_cells and next_index in self.dynamic_wreck_cells:
+					if abs(next_x - goal_cell[0]) > 1 or abs(next_z - goal_cell[1]) > 1:
+						new_cost += self.dynamic_wreck_cells[next_index]
 				if avoid_points:
 					new_cost += self._avoid_penalty((next_x, next_z), avoid_points)
 				if self._failed_edges:
@@ -1830,7 +1907,7 @@ class TerrainGrid(object):
 		result = [path[0]]
 		index = 0
 		while index < len(path) - 1:
-			furthest = min(len(path) - 1, index + 6)
+			furthest = min(len(path) - 1, index + 12)
 			while furthest > index + 1:
 				if (self.shortcut_preserves_climb_approach(
 						path, index, furthest) and
@@ -1838,8 +1915,6 @@ class TerrainGrid(object):
 						not self.segment_has_baked_hazard(
 							path[index], path[furthest], BAKED_FATAL_HAZARDS) and
 						not self._segment_near_baked_hazard(path[index], path[furthest]) and
-						not self.is_mountain_blocked(path[index], path[furthest]) and
-						not self.is_chord_impassable(path[index], path[furthest]) and
 						self.segment_clear(path[index], path[furthest])):
 					break
 				furthest -= 1
@@ -1897,10 +1972,10 @@ class TerrainNavigator(object):
 		# continuation search starts after the bot reaches that safe endpoint.
 		self.search_max_expansions = 128
 		if self.grid.prebaked:
-			self.search_budget_per_frame = 8000
-			self.search_budget_per_path = 8000
-			self.search_time_budget = 0.0100
-			self.search_max_expansions = 8000
+			self.search_budget_per_frame = 14000
+			self.search_budget_per_path = 14000
+			self.search_time_budget = 0.0120
+			self.search_max_expansions = 14000
 		self.search_completed = 0
 		self.search_failed = 0
 		self.search_now = 0.0
@@ -1961,6 +2036,8 @@ class TerrainNavigator(object):
 		if last_t is not None and _distance_2d(current, last_t) > 2.5:
 			if (not self.grid.segment_has_baked_hazard(
 					current, last_t, BAKED_FATAL_HAZARDS) and
+					not self.grid.is_mountain_blocked(current, last_t) and
+					not self.grid.is_chord_impassable(current, last_t) and
 					self.grid.segment_clear(current, last_t)):
 				return tuple(last_t)
 		if not allow_safe_local and _distance_2d(current, goal) > 20.0:
@@ -1974,6 +2051,8 @@ class TerrainNavigator(object):
 			return tuple(fallback)
 		if (not self.grid.segment_has_baked_hazard(
 				current, goal, BAKED_FATAL_HAZARDS) and
+				not self.grid.is_mountain_blocked(current, goal) and
+				not self.grid.is_chord_impassable(current, goal) and
 				self.grid.segment_clear(current, goal)):
 			state['last_target'] = tuple(goal)
 			self._set_fallback_mode(bot_id, 'safe_direct')
@@ -2147,7 +2226,7 @@ class TerrainNavigator(object):
 			self.searches[key] = search
 			self.search_times[key] = float(now)
 			if self.grid.prebaked:
-				search.step(max(8000, int(self.search_max_expansions)))
+				search.step(1600)
 				if search.done:
 					self._finish_search(key, search, now)
 					return key, self.paths[key]

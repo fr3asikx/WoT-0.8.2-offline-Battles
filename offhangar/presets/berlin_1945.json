@@ -1,0 +1,9 @@
+{
+  "title": {"en": "Berlin 1945: street fighting", "ru": "Берлин 1945: уличные бои"},
+  "description": {"en": "IS and T-34-85 push through the city against Tiger II and Panthers. Best played in an IS.", "ru": "ИС и Т-34-85 прорываются через город против «Тигров II» и «Пантер». Лучше всего на ИС."},
+  "map": "04_himmelsdorf",
+  "gameplay": "ctf",
+  "reward_factor": 1.5,
+  "allies": ["ussr:IS", "ussr:IS", "ussr:IS", "ussr:IS", "ussr:T-34-85", "ussr:T-34-85", "ussr:T-34-85", "ussr:T-34-85", "ussr:T-34-85", "ussr:ISU-152"],
+  "enemies": ["germany:PzVIB_Tiger_II", "germany:PzVIB_Tiger_II", "germany:PzVIB_Tiger_II", "germany:PzV", "germany:PzV", "germany:PzV", "germany:PzV", "germany:PzIV", "germany:PzIV", "germany:PzIV", "germany:JagdPanther"]
+}

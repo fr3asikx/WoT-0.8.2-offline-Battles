@@ -6,7 +6,7 @@ from itertools import cycle
 
 import items
 import nations
-from AccountCommands import VEHICLE_SETTINGS_FLAG
+from AccountCommands import LOCK_REASON, VEHICLE_SETTINGS_FLAG
 try:
 	from constants import ACCOUNT_ATTR
 except (ImportError, AttributeError):
@@ -295,10 +295,26 @@ def getOfflineInventory():
 		'compDescr': {}
 	}
 
+	_career_owned = None
+	_career_locks = {}
+	from gui.mods.offhangar import career as _career
+	if _career.is_active():
+		_career_owned = _career.owned()
+		_career_locks = _career.locks()
+
 	for key, value in g_list._VehicleList__ids.items():
 		if 'Type59_Gold' in key:
 			continue
 		vehicle = vehicles.VehicleDescr(typeID=value)
+		if _career_owned is not None and vehicle.type.compactDescr not in _career_owned:
+			# not in the career garage; ids keep counting so every tank and tankman
+			# has the same id whether or not the tanks before it are owned
+			i_crew += len(vehicle.type.crewRoles)
+			i += 1
+			continue
+		if vehicle.type.compactDescr in _career_locks:
+			# still in the battle its player walked out of: the client shows 'in battle'
+			data[ITEM_TYPE_INDICES['vehicle']]['lock'][i] = LOCK_REASON.ON_ARENA
 		compDescr[i] = vehicle.makeCompactDescr()
 		turretGun = (vehicles.makeIntCompactDescrByID('vehicleTurret', *vehicle.turrets[0][0]['id']), vehicles.makeIntCompactDescrByID('vehicleGun', *vehicle.turrets[0][0]['guns'][0]['id']))
 
@@ -306,7 +322,9 @@ def getOfflineInventory():
 		tmanListCycle = cycle(tmanList)
 
 		data[ITEM_TYPE_INDICES['vehicle']]['crew'].update({i: [tmanID for tmanID in xrange(i_crew, len(tmanList) + i_crew)]})
-		data[ITEM_TYPE_INDICES['vehicle']]['settings'].update({i: VEHICLE_SETTINGS_FLAG.AUTO_REPAIR | VEHICLE_SETTINGS_FLAG.AUTO_LOAD})
+		# In a career the player switches automatic resupply on himself (Service window).
+		data[ITEM_TYPE_INDICES['vehicle']]['settings'].update({i: VEHICLE_SETTINGS_FLAG.AUTO_REPAIR if _career_owned is not None
+			else VEHICLE_SETTINGS_FLAG.AUTO_REPAIR | VEHICLE_SETTINGS_FLAG.AUTO_LOAD})
 		data[ITEM_TYPE_INDICES['vehicle']]['compDescr'].update(compDescr)
 		data[ITEM_TYPE_INDICES['vehicle']]['eqs'].update({i: [0, 0, 0]})
 		data[ITEM_TYPE_INDICES['vehicle']]['eqsLayout'].update({i: [0, 0, 0]})
@@ -315,7 +333,12 @@ def getOfflineInventory():
 
 		for tmanID in xrange(i_crew, len(tmanList) + i_crew):
 			tDescr = items.tankmen.TankmanDescr(compactDescr=next(tmanListCycle))
-			tDescr.addXP(10000000)
+			if _career_owned is not None:
+				# a career crew is fully trained and has the experience for exactly one
+				# skill, not for all of them at once
+				tDescr.addXP(sum(tDescr.levelUpXpCost(_lvl, 1) for _lvl in xrange(items.tankmen.MAX_SKILL_LEVEL)))
+			else:
+				tDescr.addXP(10000000)
 			data[ITEM_TYPE_INDICES['tankman']]['vehicle'][tmanID] = i
 			data[ITEM_TYPE_INDICES['tankman']]['compDescr'][tmanID] = tDescr.makeCompactDescr()
 			i_crew += 1
@@ -323,16 +346,19 @@ def getOfflineInventory():
 		i += 1
 
 	try:
-		for _nid in nations.INDICES.values():
-			for _sid in g_cache.shells(_nid).keys():
-				_scd = vehicles.makeIntCompactDescrByID('shell', _nid, _sid)
-				data[ITEM_TYPE_INDICES['shell']][_scd] = max(int(data[ITEM_TYPE_INDICES['shell']].get(_scd, 0) or 0), 1000)
-		for _eid in g_cache.equipments().keys():
-			_ecd = vehicles.makeIntCompactDescrByID('equipment', nations.NONE_INDEX, _eid)
-			data[ITEM_TYPE_INDICES['equipment']][_ecd] = max(int(data[ITEM_TYPE_INDICES['equipment']].get(_ecd, 0) or 0), 100)
-		for _oid in g_cache.optionalDevices().keys():
-			_ocd = vehicles.makeIntCompactDescrByID('optionalDevice', nations.NONE_INDEX, _oid)
-			data[ITEM_TYPE_INDICES['optionalDevice']][_ocd] = max(int(data[ITEM_TYPE_INDICES['optionalDevice']].get(_ocd, 0) or 0), 100)
+		# A career buys its shells, consumables and equipment (command_handlers
+		# _career_change_supplies); the default server keeps its full depot.
+		if _career_owned is None:
+			for _nid in nations.INDICES.values():
+				for _sid in g_cache.shells(_nid).keys():
+					_scd = vehicles.makeIntCompactDescrByID('shell', _nid, _sid)
+					data[ITEM_TYPE_INDICES['shell']][_scd] = max(int(data[ITEM_TYPE_INDICES['shell']].get(_scd, 0) or 0), 1000)
+			for _eid in g_cache.equipments().keys():
+				_ecd = vehicles.makeIntCompactDescrByID('equipment', nations.NONE_INDEX, _eid)
+				data[ITEM_TYPE_INDICES['equipment']][_ecd] = max(int(data[ITEM_TYPE_INDICES['equipment']].get(_ecd, 0) or 0), 100)
+			for _oid in g_cache.optionalDevices().keys():
+				_ocd = vehicles.makeIntCompactDescrByID('optionalDevice', nations.NONE_INDEX, _oid)
+				data[ITEM_TYPE_INDICES['optionalDevice']][_ocd] = max(int(data[ITEM_TYPE_INDICES['optionalDevice']].get(_ocd, 0) or 0), 100)
 	except Exception:
 		pass
 	apply_state_to_inventory(data)
@@ -357,25 +383,55 @@ def getOfflineStats():
 		unlocksSet.update(vData)
 		vehiclesSet.update(vData)
 
-	attrs = 0
-	for field in dir(ACCOUNT_ATTR):
-		value = getattr(ACCOUNT_ATTR, field, None)
-		if isinstance(value, (int, long)):
-			attrs |= value
+	attrs = 65535
+	prem_exp = int(time.time()) + 7 * 86400
+	acc_gold = 1000000
+	acc_credits = 100000000
+	acc_freexp = 100000000
+	acc_slots = 2000
+	acc_berths = 40
+	try:
+		from gui.mods.offhangar.state import get_account_premium_state
+		_p_st = get_account_premium_state()
+		attrs = int(_p_st.get('attrs', 65535))
+		prem_exp = int(_p_st.get('premiumExpiryTime', 0))
+		acc_gold = int(_p_st.get('gold', 1000000))
+		acc_credits = int(_p_st.get('credits', 100000000))
+		acc_freexp = int(_p_st.get('freeXP', 100000000))
+		acc_slots = int(_p_st.get('slots', 2000))
+		acc_berths = int(_p_st.get('berths', 40))
+	except Exception:
+		pass
 
 	vehTypeXP = dict([(i, 0) for i in vehiclesSet])
+	eliteSet = vehiclesSet
+	multipliedXPSet = unlocksSet
+	# 0 = the client refuses every tank sale (VehicleSellsLeftValidator); selling does
+	# nothing on the default server anyway
+	sellsLeft = 0
+
+	from gui.mods.offhangar import career as _career
+	if _career.is_active():
+		# shells and consumables stay available to everyone; tanks and modules are
+		# only what the career has researched
+		_free_types = (ITEM_TYPE_INDICES['optionalDevice'], ITEM_TYPE_INDICES['equipment'], ITEM_TYPE_INDICES['shell'])
+		unlocksSet = set(cd for cd in unlocksSet if items.getTypeOfCompactDescr(cd) in _free_types) | _career.unlocks()
+		vehTypeXP.update(_career.veh_xp())
+		eliteSet = _career.elite()
+		multipliedXPSet = set()
+		sellsLeft = 100
 
 	return {
 		'account': {
 			'autoBanTime': 0,
 			'attrs': attrs,
 			'clanDBID': 0,
-			'premiumExpiryTime': time.time() + 86400,
-			'credits': 100000000,
-			'gold': 1000000,
-			'slots': 2000,
-			'berths': 40,
-			'freeXP': 100000000,
+			'premiumExpiryTime': prem_exp,
+			'credits': acc_credits,
+			'gold': acc_gold,
+			'slots': acc_slots,
+			'berths': acc_berths,
+			'freeXP': acc_freexp,
 			'dossier': '',
 			'clanInfo': ('', '', 0, 0, 0),
 			'accOnline': 0,
@@ -394,15 +450,18 @@ def getOfflineStats():
 			'playLimits': ((0, ''), (0, '')),
 		},
 		'stats': {
-			'credits': 100000000,
-			'gold': 1000000,
+			'credits': acc_credits,
+			'gold': acc_gold,
+			'attrs': attrs,
+			'premiumExpiryTime': prem_exp,
 			'vehTypeXP': vehTypeXP,
 			'vehTypeLocks': {},
 			'restrictions': {},
 			'globalVehicleLocks': {},
 			'unlocks': unlocksSet,
-			'eliteVehicles': vehiclesSet,
-			'multipliedXPVehs': unlocksSet,
+			'eliteVehicles': eliteSet,
+			'multipliedXPVehs': multipliedXPSet,
+			'vehicleSellsLeft': sellsLeft,
 			'oldVehInvID': 0,
 			'SPA': {'/common/goldfish_bonus_applied/': u'1'},
 			'globalRating': 0,
@@ -425,14 +484,13 @@ import json as _offh_stats_json
 _PERSIST_STATS_CACHE = None
 
 def _get_persist_stats_path():
-    try:
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        user_dir = os.path.join(base_dir, 'offhangar_user')
-        if not os.path.isdir(user_dir):
-            os.makedirs(user_dir)
-        return os.path.join(user_dir, 'account_stats.json')
-    except Exception:
-        return 'offhangar_account_stats.json'
+    # Next to the other saves. It used to live in the mod folder, where every
+    # update replaced it; a record found there is taken over once.
+    from gui.mods.offhangar import paths
+    path = os.path.join(paths.USER_DIR, 'account_stats.json')
+    mod_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    paths._migrate_file(os.path.join(mod_dir, 'offhangar_user', 'account_stats.json'), path)
+    return path
 
 def _load_persistent_account_stats():
     global _PERSIST_STATS_CACHE
