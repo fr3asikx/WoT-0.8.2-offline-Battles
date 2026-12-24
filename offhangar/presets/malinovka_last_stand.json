@@ -1,6 +1,6 @@
 {
-  "title": {"en": "Malinovka: one tank against fifteen MS-1", "ru": "Малиновка: один танк против пятнадцати МС-1"},
-  "description": {"en": "You are alone against fifteen MS-1. Take a Maus.", "ru": "Вы один против пятнадцати МС-1. Берите «Маус»."},
+  "title": {"en": "Malinovka: one tank against fifteen MS-1", "ru": "Малиновка: один танк против пятнадцати МС-1", "de": "Malinowka: ein Panzer gegen fünfzehn MS-1"},
+  "description": {"en": "You are alone against fifteen MS-1. Take a Maus.", "ru": "Вы один против пятнадцати МС-1. Берите «Маус».", "de": "Du stehst allein gegen fünfzehn MS-1. Nimm eine Maus."},
   "map": "02_malinovka",
   "gameplay": "ctf",
   "reward_factor": 1.0,

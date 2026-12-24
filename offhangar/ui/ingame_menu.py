@@ -120,7 +120,7 @@ def get_lang():
 
 def get_localized_str(key, **kwargs):
 	lang = get_lang()
-	table = STRINGS.get(lang, STRINGS['ru'])
+	table = STRINGS.get(lang, STRINGS['en'])
 	val = table.get(key, key)
 	if kwargs:
 		try:

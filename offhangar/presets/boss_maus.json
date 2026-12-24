@@ -1,6 +1,6 @@
 {
-  "title": {"en": "Boss raid: the 21 000 HP Maus", "ru": "Рейд на босса: «Маус» на 21 000 HP"},
-  "description": {"en": "You and six tier VIII heavies hunt one Maus with seven times its hit points.", "ru": "Вы и шесть тяжёлых танков VIII уровня охотитесь на один «Маус» с семикратным запасом прочности."},
+  "title": {"en": "Boss raid: the 21 000 HP Maus", "ru": "Рейд на босса: «Маус» на 21 000 HP", "de": "Jagd auf den Endgegner: die Maus mit 21.000 Strukturpunkten"},
+  "description": {"en": "You and six tier VIII heavies hunt one Maus with seven times its hit points.", "ru": "Вы и шесть тяжёлых танков VIII уровня охотитесь на один «Маус» с семикратным запасом прочности.", "de": "Du und sechs schwere Panzer der Stufe VIII jagen eine Maus mit siebenmal so vielen Strukturpunkten."},
   "map": "04_himmelsdorf",
   "gameplay": "ctf",
   "reward_factor": 2.0,

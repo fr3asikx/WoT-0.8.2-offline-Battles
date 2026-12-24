@@ -60,7 +60,35 @@ try {
     $record = Join-Path $mod 'offhangar_user\account_stats.json'
     if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record -Force; Write-Host 'removed account_stats.json' }
 
-    # 6. the launcher
+    # 6. files no player needs: an outdated second copy of the mod that nothing loads,
+    #    developer tools and sources, and spare copies of the native library
+    $version = Split-Path -Parent (Split-Path -Parent $client)   # ...\res_mods\<version>
+    $unused = @(
+        (Join-Path $client 'offhangar'),
+        (Join-Path $version 'scripts\offhangar_tools'),
+        (Join-Path $version 'tools\offline_worker_starter.py'),
+        (Join-Path $version 'tools\packed_xml.py'),
+        (Join-Path $version 'tools\native_pyd'),
+        (Join-Path $mod 'tools\navedit_editor.py'),
+        (Join-Path $mod 'tools\render_tactical_map.py'),
+        (Join-Path $mod 'native\src'),
+        (Join-Path $mod 'offh_mt.pyd')
+    )
+    $unused += @(Get-ChildItem -LiteralPath (Join-Path $version 'tools\native') -File |
+        Where-Object { $_.Name -ne 'offh_math.dll' } | ForEach-Object { $_.FullName })
+    foreach ($path in $unused) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+    $native = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter 'offh_mt.pyd')
+    if ($native.Count -ne 1 -or $native[0].DirectoryName -ne (Join-Path $mod 'native')) { throw 'the release must hold exactly one offh_mt.pyd, in offhangar\native' }
+
+    # 7. the version label of the login page, Russian in the base zip for every player
+    foreach ($xml in (Get-ChildItem -LiteralPath (Join-Path $stage 'res_mods') -Recurse -File -Filter 'version.xml')) {
+        $text = [System.IO.File]::ReadAllText($xml.FullName) -replace '<version>[^<]*</version>', '<version>(CBT)</version>'
+        [System.IO.File]::WriteAllText($xml.FullName, $text, (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    # 8. the launcher
     Copy-Item -LiteralPath (Join-Path $repo 'launcher\Offline_Launcher.bat') -Destination $stage -Force
     Copy-Item -LiteralPath (Join-Path $repo 'launcher\offhangar_launcher') -Destination $stage -Recurse -Force
 

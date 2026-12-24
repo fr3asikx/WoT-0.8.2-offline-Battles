@@ -7,7 +7,7 @@
 
 ## New in 2.2
 
-* **Career mode**: The login page offers two servers. `W.o.T OB2.0 CBT` is the sandbox, where everything is unlocked as before. On `W.o.T OB2.0 Career` you start with the five regular tier 1 tanks, 6,000 credits and 500 gold, and work your way up: research with experience, buy with credits, train your crew in battle and pay for ammunition, consumables and repairs. The career has its own save and never touches your sandbox save.
+* **Career mode**: The login page offers two servers. `W.o.T OB2.0 CBT` is the sandbox, where everything is unlocked as before. On `W.o.T OB2.0 Career` you start with the five regular tier 1 tanks, 6,000 credits and 500 gold, and work your way up: research with experience, buy with credits, train your crew in battle and pay for ammunition, consumables and repairs. In every third battle, on average, both teams have two artillery tanks, and each enemy one you destroy earns 5 gold. The career has its own save and never touches your sandbox save.
 * **Launcher and match options**: see [below](#launcher-and-match-options).
 * All changes are listed in [PATCHNOTES.txt](PATCHNOTES.txt).
 
@@ -22,10 +22,9 @@
   * Smooth hill climbing on steep mountain maps (*Dragon Ridge*, *Westfield*, *El Halluf*, *Abbey*) and navigation through destructible obstacles.
 * **Native bot physics** Every bot runs on its own WGVehiclePhysics2 + WGVehicleFilter2 native physics body the same engine the stock client uses for the player vehicle. Tanks actually push against terrain, slide on slopes, and react to collisions instead of floating through them.
 * **Prebaked navigation graphs for all 33 maps** Pathfinding is built on precomputed navigation meshes with real terrain heights, water/cliff hazard marking, and 3D mountain occlusion checks. Bots find routes around buildings and ridgelines rather than trying to drive through them.
-* **RU / EN Localization**: Automatic client language detection.
+* **EN / DE / RU localization**: The mod's own texts follow the language of your client, or the one you choose in the launcher.
 * **Battle replay recording** Every battle saves a standard `.wotreplay` file you can watch back or share.
 * **Random battle atmosphere, 2012 style** Over 1,000 era-accurate RU/EU nicknames, dynamic in-battle chat with tactical callouts, and the **Ace Bot Hall of Fame** - the mod's developers, consultants, and CBT testers drive their signature tanks alongside you.
-* **RU / EN localization** Language is picked automatically based on your client locale.
 
 ### Installation
 
@@ -41,6 +40,7 @@ Extract the archive into the game folder so that `Offline_Launcher.bat` and the 
 
 | In the launcher | Key in `offhangar_user\config.json` | Values (default first) |
 | --- | --- | --- |
+| Language | `language_override` | `""` = as the client, `en`, `de`, `ru` (texts of the mod and the launcher only) |
 | Scenario | `battle_preset` | `""`, or the file name of a scenario in `presets\` |
 | Map / Mode | `force_map` / `force_gameplay` | `""` = random, `02_malinovka`… / `ctf`, `domination`, `assault` |
 | Your team / Enemy team | `team_size_allies` / `team_size_enemies` | `0` = the garage button, `1`–`15` (your tank counts as an ally) |
@@ -99,7 +99,7 @@ This project is a non-commercial modification for the classic version of World o
 
 ### Новое в версии 2.2
 
-* **Режим карьеры** На экране входа теперь два сервера. `W.o.T OB2.0 CBT` — песочница, где всё открыто, как и раньше. На `W.o.T OB2.0 Career` вы начинаете с пяти обычных танков I уровня, 6 000 кредитов и 500 золота и развиваетесь сами: исследуете технику за опыт, покупаете за кредиты, обучаете экипаж в боях и платите за снаряды, снаряжение и ремонт. У карьеры отдельное сохранение, сохранение песочницы она не затрагивает.
+* **Режим карьеры** На экране входа теперь два сервера. `W.o.T OB2.0 CBT` — песочница, где всё открыто, как и раньше. На `W.o.T OB2.0 Career` вы начинаете с пяти обычных танков I уровня, 6 000 кредитов и 500 золота и развиваетесь сами: исследуете технику за опыт, покупаете за кредиты, обучаете экипаж в боях и платите за снаряды, снаряжение и ремонт. В среднем в каждом третьем бою у обеих команд есть по две САУ, и за каждую уничтоженную САУ противника вы получаете 5 золота. У карьеры отдельное сохранение, сохранение песочницы она не затрагивает.
 * **Лаунчер и настройки боя** — описание ниже.
 * Полный список изменений (на английском): [PATCHNOTES.txt](PATCHNOTES.txt).
 
@@ -129,7 +129,7 @@ This project is a non-commercial modification for the classic version of World o
 
 * **Атмосфера рандома 2012-го** Более 1000 аутентичных RU/EU никнеймов эпохи, живой боевой чат с тактическими командами и **Зал славы ботов-асов** - в боях на своих любимых танках встречаются разработчики, консультанты и тестеры мода.
 
-* **Локализация RU / EN** Язык определяется автоматически по настройкам клиента.
+* **Локализация EN / DE / RU** Собственные тексты мода следуют языку клиента или языку, выбранному в лаунчере.
 
 ---
 
@@ -149,6 +149,7 @@ This project is a non-commercial modification for the classic version of World o
 
 | В лаунчере | Ключ в `offhangar_user\config.json` | Значения (первое — по умолчанию) |
 | --- | --- | --- |
+| Язык | `language_override` | `""` = как у клиента, `en`, `de`, `ru` (только тексты мода и лаунчера) |
 | Сценарий | `battle_preset` | `""` или имя файла сценария из `presets\` |
 | Карта / Режим | `force_map` / `force_gameplay` | `""` = случайно, `02_malinovka`… / `ctf`, `domination`, `assault` |
 | Ваша команда / Команда противника | `team_size_allies` / `team_size_enemies` | `0` = кнопка в ангаре, `1`–`15` (ваш танк входит в союзников) |

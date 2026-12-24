@@ -506,8 +506,10 @@ Add-Type -AssemblyName System.Drawing
 
 $P = Get-Paths $GameDir
 $langAll = Read-JsonFile (Join-Path $PSScriptRoot 'launcher_lang.json')
-$Lang = 'en'
-if ([System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'ru') { $Lang = 'ru' }
+$cfg = Read-UserConfig $P
+$Lang = [string](Get-Prop $cfg 'language_override' '')
+if (-not (Get-Prop $langAll $Lang $null)) { $Lang = [System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName }
+if (-not (Get-Prop $langAll $Lang $null)) { $Lang = 'en' }
 function T([string]$key) {
     # missing translation -> English -> the key itself
     return [string](Get-Prop (Get-Prop $langAll $Lang $null) $key (Get-Prop (Get-Prop $langAll 'en' $null) $key $key))
@@ -555,7 +557,6 @@ function Add-Header([string]$key) {
     $script:Y += 28
 }
 
-$cfg = Read-UserConfig $P
 $presets = Get-Presets $P $Lang
 
 Add-Header 'h_battle'
@@ -580,6 +581,8 @@ $cbXp = Add-Row 'xp' $factorItems (Find-Index $factorItems ([double](Get-Prop $c
 $cbCredits = Add-Row 'credits' $factorItems (Find-Index $factorItems ([double](Get-Prop $cfg 'economy_credits_factor' 1.0)))
 
 Add-Header 'h_other'
+$langItems = @((New-Item2 (T 'language_auto') ''), (New-Item2 'English' 'en'), (New-Item2 'Deutsch' 'de'), (New-Item2 ([string]::new([char[]](0x420, 0x443, 0x441, 0x441, 0x43A, 0x438, 0x439))) 'ru'))
+$cbLang = Add-Row 'language' $langItems (Find-Index $langItems (Get-Prop $cfg 'language_override' ''))
 $countItems = @(5, 10, 20, 30 | ForEach-Object { New-Item2 ((T 'seconds') -f $_) ([double]$_) })
 $cbCountdown = Add-Row 'countdown' $countItems (Find-Index $countItems ([double](Get-Prop $cfg 'prebattle_countdown_seconds' 20.0)))
 
@@ -641,10 +644,12 @@ function Update-PresetState {
     else { $info.Text = ($presets | Where-Object { $_.Id -eq $cbPreset.SelectedItem.Value } | Select-Object -First 1).Description }
 }
 $cbPreset.Add_SelectedIndexChanged({ Update-PresetState })
+$cbLang.Add_SelectedIndexChanged({ $info.Text = T 'language_hint' })
 Update-PresetState
 
 function Save-Options {
     Save-UserConfig $P @{
+        language_override = [string]$cbLang.SelectedItem.Value
         battle_preset = [string]$cbPreset.SelectedItem.Value
         force_map = [string]$cbMap.SelectedItem.Value
         force_gameplay = [string]$cbMode.SelectedItem.Value

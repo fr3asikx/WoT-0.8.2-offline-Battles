@@ -93,29 +93,29 @@ class SettleBattleTest(unittest.TestCase):
 		return None, 10 * sum(changes.values())
 
 	def test_without_automatic_resupply_what_was_used_is_gone(self):
-		# 15 of shell A fired, the kit in slot 0 used
-		self.assertEqual(self.settle(1, [25, 10], [0]), (0, 0))
+		# 15 of shell A fired, the kit in slot 0 used; the gun lists its shells the other way round
+		self.assertEqual(self.settle(1, [SHELL_B, 10, SHELL_A, 25], [0]), (0, 0))
 		self.assertEqual(self.vehData['shells'][VEH_INV_ID], [SHELL_A, 25, SHELL_B, 10])
 		self.assertEqual(self.vehData['eqs'][VEH_INV_ID], [0, 0, 0])
 		self.assertEqual(self.bought, [])
 
 	def test_with_automatic_resupply_it_is_bought_back_and_paid(self):
 		self.vehData['settings'][VEH_INV_ID] = _Flags.AUTO_LOAD | _Flags.AUTO_EQUIP
-		self.assertEqual(self.settle(1, [25, 10], [0]), (150, 10))
+		self.assertEqual(self.settle(1, [SHELL_B, 10, SHELL_A, 25], [0]), (150, 10))
 		self.assertEqual(self.vehData['shells'][VEH_INV_ID], [SHELL_A, 40, SHELL_B, 10])
 		self.assertEqual(self.vehData['eqs'][VEH_INV_ID], [KIT, 0, 0])
 		self.assertEqual(self.bought, [{SHELL_A: 15}, {KIT: 1}])
 
 	def test_each_switch_works_on_its_own(self):
 		self.vehData['settings'][VEH_INV_ID] = _Flags.AUTO_LOAD
-		self.assertEqual(self.settle(1, [25, 10], [0]), (150, 0))
+		self.assertEqual(self.settle(1, [SHELL_B, 10, SHELL_A, 25], [0]), (150, 0))
 		self.assertEqual(self.vehData['shells'][VEH_INV_ID], [SHELL_A, 40, SHELL_B, 10])
 		self.assertEqual(self.vehData['eqs'][VEH_INV_ID], [0, 0, 0])
 
 	def test_resupply_that_cannot_be_paid_leaves_the_tank_short(self):
 		self.vehData['settings'][VEH_INV_ID] = _Flags.AUTO_LOAD | _Flags.AUTO_EQUIP
 		self.can_pay = False
-		self.assertEqual(self.settle(1, [25, 10], [0]), (0, 0))
+		self.assertEqual(self.settle(1, [SHELL_B, 10, SHELL_A, 25], [0]), (0, 0))
 		self.assertEqual(self.vehData['shells'][VEH_INV_ID], [SHELL_A, 25, SHELL_B, 10])
 		self.assertEqual(self.vehData['eqs'][VEH_INV_ID], [0, 0, 0])
 

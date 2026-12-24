@@ -34,6 +34,19 @@ class CareerRulesTest(unittest.TestCase):
 		self.assertEqual((meta['credits'], meta['gold']), (career.START_CREDITS, career.START_GOLD))
 		self.assertEqual((meta['freeXP'], meta['premiumExpiryTime']), (0, 0))
 
+	def test_artillery_in_every_third_battle(self):
+		rolls = [career.roll_spgs(i / 300.0) for i in range(300)]
+		self.assertEqual((rolls.count(2), rolls.count(0)), (100, 200))
+
+	def test_gold_only_for_enemy_artillery_the_player_destroyed(self):
+		def veh(team, cd, killer):
+			return {'team': team, 'typeCompDescr': cd, 'killerID': killer}
+		spg, tank = 1, 2
+		results = {10: veh(1, tank, 0), 11: veh(1, spg, 10), 12: veh(1, tank, 0),
+			20: veh(2, spg, 10), 21: veh(2, spg, 10), 22: veh(2, tank, 10), 23: veh(2, spg, 12), 24: veh(2, spg, 0)}
+		self.assertEqual(career.spg_gold(results, 10, lambda cd: cd == spg), 10)
+		self.assertEqual(career.spg_gold(results, 12, lambda cd: cd == spg), 5)
+
 	def test_only_real_tier_one_tanks_bought_for_credits_are_starters(self):
 		self.assertTrue(career.is_starter(1, frozenset(['lightTank']), 'ussr:MS-1'))
 		self.assertFalse(career.is_starter(2, frozenset(['lightTank']), 'ussr:BT-2'))

@@ -1,6 +1,6 @@
 {
-  "title": {"en": "Tiger ace 1943: five Tigers hold the line", "ru": "Ас на «Тигре» 1943: пять «Тигров» держат оборону"},
-  "description": {"en": "You and four Tigers against twelve T-34. Best played in a Tiger.", "ru": "Вы и четыре «Тигра» против двенадцати Т-34. Лучше всего на «Тигре»."},
+  "title": {"en": "Tiger ace 1943: five Tigers hold the line", "ru": "Ас на «Тигре» 1943: пять «Тигров» держат оборону", "de": "Tiger-Ass 1943: fünf Tiger halten die Stellung"},
+  "description": {"en": "You and four Tigers against twelve T-34. Best played in a Tiger.", "ru": "Вы и четыре «Тигра» против двенадцати Т-34. Лучше всего на «Тигре».", "de": "Du und vier Tiger gegen zwölf T-34. Am besten mit einem Tiger."},
   "map": "05_prohorovka",
   "gameplay": "ctf",
   "reward_factor": 1.5,

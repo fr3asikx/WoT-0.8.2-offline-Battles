@@ -23,6 +23,11 @@ START_GOLD = 500
 # this in a career (offline_battle.py results). The mod's own formula paid a tier 1
 # battle about 26,000 credits and 800 XP; the user chose "about a quarter".
 ECONOMY_FACTOR = 0.25
+# The user's rule: artillery in every third battle, then two on each side, and gold for
+# each enemy one the player destroys.
+SPG_BATTLE_CHANCE = 1.0 / 3
+SPGS_PER_TEAM = 2
+SPG_KILL_GOLD = 5
 MAX_BATTLE_SECONDS = 900
 LOCK_SECONDS = (60.0, 420.0)  # the user's range for a tank left behind in a battle
 
@@ -52,6 +57,19 @@ def newest_old_save(names_and_times):
 	over, whatever name is logged in now. None if there is none."""
 	old = [(mtime, name) for name, mtime in names_and_times if name.endswith('_state_career.dat')]
 	return max(old)[1] if old else None
+
+
+def roll_spgs(roll):
+	"""Artillery per team for a battle; roll = 0.0 .. 1.0."""
+	return SPGS_PER_TEAM if roll < SPG_BATTLE_CHANCE else 0
+
+
+def spg_gold(results, playerVehID, isSPG):
+	"""Gold for the enemy artillery the player destroyed. results = the 'vehicles' of the
+	battle results, isSPG(typeCompDescr) -> bool."""
+	team = results[playerVehID]['team']
+	return SPG_KILL_GOLD * len([v for v in results.values()
+		if v.get('killerID') == playerVehID and v['team'] != team and isSPG(v['typeCompDescr'])])
 
 
 def start_account_meta():
@@ -418,15 +436,15 @@ def _tell_result(earned):
 		pass
 
 
-def award_battle(arenaID, vehCD, xp, free_xp, credits, repair, ammo):
+def award_battle(arenaID, vehCD, xp, free_xp, credits, repair, ammo, gold=0):
 	"""Book what the battle results screen shows. Once per battle."""
 	if not is_active() or arenaID == _awarded_arena[0]:
 		return None
 	_awarded_arena[0] = arenaID
-	return book_battle(vehCD, xp, free_xp, credits, repair, ammo)
+	return book_battle(vehCD, xp, free_xp, credits, repair, ammo, gold)
 
 
-def book_battle(vehCD, xp, free_xp, credits, repair, ammo=0):
+def book_battle(vehCD, xp, free_xp, credits, repair, ammo=0, gold=0):
 	from gui.mods.offhangar import state as _st
 	state, career = _load()
 	career['vehTypeXP'][vehCD] = int(career['vehTypeXP'].get(vehCD, 0)) + int(xp)
@@ -434,4 +452,5 @@ def book_battle(vehCD, xp, free_xp, credits, repair, ammo=0):
 	money = _st.get_account_premium_state()
 	return _st.update_account_premium_state(
 		credits=battle_income(money['credits'], credits, repair, ammo),
+		gold=money['gold'] + int(gold),
 		free_xp=money['freeXP'] + int(free_xp))

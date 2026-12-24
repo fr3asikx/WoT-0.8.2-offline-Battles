@@ -5,6 +5,63 @@ Compared with 2.1 beta 1 (2 November 2026)
 
 
 ======================================================================
+2.2.1: FIXES AND CLEANUP (24 DECEMBER 2026)
+======================================================================
+
+Fixes
+
+- Aiming: the gun now follows the crosshair on the ground. Before, the
+  aimed point went through the ground and ended about 1,000 m away, so
+  the gun marker and the crosshair drifted apart. The gun is also raised
+  for the shell that is loaded, not always for the first type.
+- Ammunition: the battle starts with the shells loaded in the garage,
+  type by type. Before, a tank with several guns could get the right
+  number of the wrong shells.
+- The settings window is no longer empty on some PCs. This happened when
+  the shared settings file of the game had no complete mouse settings.
+- The voice chat error no longer pops up when the settings are opened.
+- The command wheel stays open while the key is held. Before, it opened
+  again and again, and no command could be chosen.
+- The loading screen stays until the map is loaded, for up to 60 seconds.
+  Before, it closed after a fixed time, and on slow PCs parts of the map
+  appeared only during the battle.
+- After changing between the CBT and the career server, the tank chosen
+  last on that server is selected again.
+- After logging out right after the garage has opened, the garage no
+  longer comes back over the login page.
+- The version label of the login page is no longer in Russian for
+  everybody.
+
+New: artillery and gold in the career
+
+- In every third career battle, on average, both teams have two
+  artillery tanks. The other career battles have none, unless you drive
+  one yourself.
+- Every enemy artillery tank you destroy earns 5 gold. The message after
+  the battle shows it.
+- Scenarios from the launcher keep their own line-ups. Nothing changes
+  on the CBT server.
+
+New: choose the language
+
+- The launcher has a new row "Language": automatic, English, German or
+  Russian. It sets the language of the launcher and of the mod's own
+  texts. The texts of the game itself (garage, battle, tank names) come
+  from your game client and stay in its language.
+
+Cleanup
+
+- The download is smaller: about 40 MB instead of 69 MB.
+- Removed files that the mod does not use: an outdated second copy of the
+  mod (scripts/client/offhangar), an unfinished helper script that could
+  start a second, hidden copy of the game (offline_worker_starter.py),
+  developer tools, C sources and spare copies of offh_mt.pyd.
+- For developers: the C sources are in the repository, now including the
+  one of offh_math.dll (src_c/offh_math.c), and tools/make_release.ps1
+  leaves all of this out of a release.
+
+
+======================================================================
 PART 1: CHANGES FROM 21 AND 22 DECEMBER 2026
 ======================================================================
 

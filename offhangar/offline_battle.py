@@ -8235,6 +8235,17 @@ def _offh_bspace():
 		return 0
 
 
+def _offh_collide_in_battle_space(space_id, *args):
+	"""Stock aiming, camera and marker code asks BigWorld.player().spaceID. When the battle map has a
+	space of its own, that one is empty: the aimed point went through the ground, 1000 m far, and the
+	gun followed it instead of the crosshair."""
+	import BigWorld
+	battle = globals().get('g_offh_battle_space', 0)
+	if battle and space_id != battle and space_id == getattr(BigWorld.player(), 'spaceID', None):
+		space_id = battle
+	return BigWorld._offh_stock_collideSegment(space_id, *args)
+
+
 def _offh_set_render_space(sid):
 	"""Make the engine RENDER space `sid` by pointing the camera at it. The
 	HSPACE diagnostic proved rendering follows camera.spaceID /
@@ -10795,22 +10806,25 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 			if _career_sup.is_active():
 				_gs_sup = globals().get('g_offh_gun_state') or {}
 				_ammo_left = []
-				while ('ammo_%d' % len(_ammo_left)) in _gs_sup:
-					_ammo_left.append(_gs_sup['ammo_%d' % len(_ammo_left)])
+				for _i_sup, _cd_sup in enumerate(_gs_sup.get('ammo_types', ())):
+					_ammo_left += [_cd_sup, _gs_sup['ammo_%d' % _i_sup]]
 				_used_slots = [int(_c.get('slot', 0)) - 3 for _c in _gs_sup.get('consumables', []) if _c.get('used')]
 				_career_supplies_paid = True
 				_ammo_cost_credits = 0
+				from items import vehicles as _veh_gold
+				p_vdata['gold'] = _career_sup.spg_gold(vehicles_dict, v_id,
+					lambda cd: 'SPG' in _veh_gold.getVehicleType(cd).tags)
 				if _career_walkout_secs is not None:
 					# walked out: booked by career.release_due when the battle would be over
 					_career_pending = {
 						'xp': int(p_vdata['xp']), 'free_xp': int(p_vdata['freeXP']),
 						'credits': int(p_vdata['credits']), 'repair': int(p_vdata['repair']),
-						'ammo_left': _ammo_left, 'used_slots': _used_slots}
+						'gold': p_vdata['gold'], 'ammo_left': _ammo_left, 'used_slots': _used_slots}
 				else:
 					# earnings first, so this battle's income can pay for the resupply
 					_career_sup.award_battle(
 						mock_arena_id, p_cd, p_vdata['xp'], p_vdata['freeXP'],
-						p_vdata['credits'], p_vdata['repair'], 0)
+						p_vdata['credits'], p_vdata['repair'], 0, p_vdata['gold'])
 					from gui.mods.offhangar import command_handlers as _career_ch
 					_ammo_cost_credits, _equip_cost_credits = _career_ch.career_settle_battle(p_cd, _ammo_left, _used_slots)[:2]
 					_career_ch.career_train_crew(p_cd, p_vdata['xp'])
@@ -10824,7 +10838,7 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 			'xpPenalty': 0, 'creditsPenalty': 0,
 			'creditsContributionIn': 0, 'creditsContributionOut': 0,
 			'tmenXP': int(p_vdata['xp']),
-			'eventCredits': 0, 'eventGold': 0, 'eventXP': 0, 'eventFreeXP': 0, 'eventTMenXP': 0,
+			'eventCredits': 0, 'eventGold': p_vdata['gold'], 'eventXP': 0, 'eventFreeXP': 0, 'eventTMenXP': 0,
 			'autoRepairCost': int(p_vdata['repair']),
 			'autoLoadCost': (_ammo_cost_credits, 0),
 			'autoEquipCost': (_equip_cost_credits, 0),
@@ -10996,7 +11010,7 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 				LOG_NOTE('CAREER lock err: %s' % (_lock_e,))
 				if _career_pending is not None:
 					_career_lock.book_battle(p_cd, _career_pending['xp'], _career_pending['free_xp'],
-						_career_pending['credits'], _career_pending['repair'])
+						_career_pending['credits'], _career_pending['repair'], gold=_career_pending['gold'])
 				if _career_notify is not None:
 					BigWorld.callback(2.60, _career_notify)
 		if not _career_held and _offh_results_window_cfg():
@@ -12853,6 +12867,9 @@ def _offh_hangar_iface_check(tag, attempt=0):
 	"""
 	try:
 		import BigWorld
+		from ConnectionManager import connectionManager
+		if getattr(connectionManager, 'offh_logged_out', False):
+			return  # logged out again before this timer fired: the login page is right, or still loading
 		from gui import WindowsManager
 		_w = getattr(WindowsManager.g_windowsManager, 'window', None)
 		_ci = getattr(_w, 'currentInterface', None)
@@ -12869,10 +12886,6 @@ def _offh_hangar_iface_check(tag, attempt=0):
 			# the player has already gone on (battle queue, research, shop ...): the lobby
 			# works, and forcing the garage in would cut off the page on screen
 			return
-		if _ci == 'login':
-			from ConnectionManager import connectionManager
-			if getattr(connectionManager, 'offh_logged_out', False):
-				return  # logged out again before this timer fired: the login page is right
 		if not _offh_hangar_iface_cfg():
 			return
 		if _w is None or attempt >= 3:
@@ -20438,6 +20451,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 		except Exception:
 			pass
 		globals()['g_offh_battle_space'] = space_id
+		if not hasattr(BigWorld, '_offh_stock_collideSegment'):
+			BigWorld._offh_stock_collideSegment = BigWorld.wg_collideSegment
+			BigWorld.wg_collideSegment = _offh_collide_in_battle_space
 		globals()['g_offh_battle_mapping'] = _offh_mh
 		globals()['g_offh_battle_mapname'] = map_name
 		# The spaceID is reused between battles, so the per-space reset
@@ -27282,7 +27298,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										abs(float(getattr(mock_veh, 'pitch', 0.0) or 0.0) - _gsa_c[4]) < 0.0008 and
 										abs(float(getattr(mock_veh, 'roll', 0.0) or 0.0) - _gsa_c[5]) < 0.0008 and
 										abs(veh_pos[0] - _gsa_c[6]) < 0.04 and
-										abs(veh_pos[2] - _gsa_c[7]) < 0.04):
+										abs(veh_pos[2] - _gsa_c[7]) < 0.04 and
+										_gsa_c[10] == _gun_state.get('shot_index')):
 									local_target_yaw = _gsa_c[8]
 									target_pitch = _gsa_c[9]
 									target_yaw = veh_yaw[0] + local_target_yaw
@@ -27291,7 +27308,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_c_aim_res = None
 									if _mt_aim_s is not None and getattr(_mt_aim_s, '_has_solve_shot', False) and not is_arty:
 										try:
-											_sh_s = td.gun['shots'][0] if isinstance(td.gun, dict) else td.gun.shots[0]
+											_sh_s = td.gun['shots'][int(_gun_state.get('shot_index', 0) or 0)]
 											_v_s = float(_sh_s['speed'] if isinstance(_sh_s, dict) else _sh_s.speed)
 											_g_s = float(_sh_s['gravity'] if isinstance(_sh_s, dict) else getattr(_sh_s, 'gravity', 9.81))
 											_c_aim_res = _mt_aim_s.native_solve_shot_angles(
@@ -27313,7 +27330,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										local_target_yaw = tYaw
 										target_pitch = gPitch
 									target_yaw = veh_yaw[0] + local_target_yaw
-									_gun_state['_gsa_cache'] = (shot_point.x, shot_point.y, shot_point.z, veh_yaw[0], float(getattr(mock_veh, 'pitch', 0.0) or 0.0), float(getattr(mock_veh, 'roll', 0.0) or 0.0), veh_pos[0], veh_pos[2], local_target_yaw, target_pitch)
+									_gun_state['_gsa_cache'] = (shot_point.x, shot_point.y, shot_point.z, veh_yaw[0], float(getattr(mock_veh, 'pitch', 0.0) or 0.0), float(getattr(mock_veh, 'roll', 0.0) or 0.0), veh_pos[0], veh_pos[2], local_target_yaw, target_pitch, _gun_state.get('shot_index'))
 						except Exception as e:
 							# v4.66 доп.9 — autoaim camera-turn freeze fix: dx/dy/dz/dist above
 							# were computed from the CAMERA-RAY shot_point taken at the top of
@@ -28433,16 +28450,15 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 
 											# Distribute maxAmmo across available shells
 											ammo_pool = _gun_state['ammo']
+											# By shell type: the garage lists them in the player's order, the gun in its own (KV-2: HE first / HEAT first)
+											v_shells = {}
 											try:
 												from CurrentVehicle import g_currentVehicle
-												v_shells = []
 												if g_currentVehicle and g_currentVehicle.item:
-													shells = getattr(g_currentVehicle.item, 'shells', [])
-													for sh in shells:
-														if hasattr(sh, 'count'): v_shells.append(sh.count)
-														elif isinstance(sh, tuple) and len(sh) >= 2: v_shells.append(sh[1])
-											except:
-												v_shells = []
+													v_shells = dict((sh.intCD, sh.count) for sh in g_currentVehicle.item.shells)
+											except Exception as _vs_e:
+												LOG_NOTE('AMMO: garage loadout not readable: %s' % (_vs_e,))
+											_gun_state['ammo_types'] = []
 
 											for i, shot in enumerate(shots):
 												try: shell = shot['shell']
@@ -28451,8 +28467,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 												except: piercing_val = getattr(shot, 'piercingPower', 100)
 												if isinstance(piercing_val, (tuple, list)): piercing_val = piercing_val[0]
 
-												if v_shells and i < len(v_shells):
-													qty = v_shells[i]
+												_shell_cd = shell['compactDescr']
+												_gun_state['ammo_types'].append(_shell_cd)
+												if _shell_cd in v_shells:
+													qty = v_shells[_shell_cd]
 												else:
 													qty = int(ammo_pool * 0.6) if i == 0 else (int(ammo_pool * 0.3) if i == 1 else int(ammo_pool * 0.1))
 													if qty == 0 and ammo_pool > 0: qty = 1
@@ -39474,6 +39492,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 			_orig_handleKeyEvent = g_offline_aih.handleKeyEvent
 			_spawn_count = [0]
 			def _mock_handleKeyEvent(event):
+				# Like the stock handler: a held key counts once. Repeats reopened the command wheel all the
+				# time (pointer back to the centre, buttons locked) and turned a held shell key into a reload.
+				if event.isRepeatedEvent():
+					return False
 				if globals().get('g_offh_battle_freeze'):
 					import Keys as _FK
 					if event.key != _FK.KEY_K:
@@ -41514,6 +41536,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_match_pool.append(_profile)
 						_team_template_summaries = {}
 						_shared_battle_mm_seed = _match_random.randint(1, 0x7ffffffe)
+						from gui.mods.offhangar import career as _career_mm
+						_career_spgs = _career_mm.roll_spgs(_match_random.random()) if _career_mm.is_active() else None
 						for _match_team in (1, 2):
 							_team_requirements = list(_human_profiles[_match_team])
 							if _match_team == _p_team and not _roster_cands and not _team_requirements:
@@ -41522,7 +41546,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							_team_rng._offh_shared_battle_seed = _shared_battle_mm_seed
 							_team_template = build_match_template(
 								_match_pool, _mo_size.get(_match_team, _n_per_team), _player_profile, _match_tiers,
-								_team_rng, _team_requirements)
+								_team_rng, _team_requirements, _career_spgs)
 							_balanced_bot_templates[_match_team] = remaining_match_template(
 								_team_template, _team_requirements)
 							_team_template_summaries[_match_team] = [
@@ -45131,9 +45155,22 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						_force_camera_to_model()
 					except Exception:
 						pass
+				_load_began = time.time()
+				def _close_loading_when_map_is_there():
+					# Like the stock BattleLoading: a slow disk needs longer than the configured time.
+					# shortcut: gives up after 60 s, raise it if a player still sees a half loaded map
+					waited = time.time() - _load_began
+					loaded = float(BigWorld.spaceLoadStatus() or 0.0)
+					if loaded < 1.0 and waited < 60.0:
+						_offh_battle_callback(0.25, _close_loading_when_map_is_there)
+						return
+					LOG_NOTE('BATTLE_LOADING closes after %.1fs, map loaded %d%%' % (waited, loaded * 100))
+					_prewarm_world_behind_loading()
+					_offh_battle_callback(0.35, _finish_battle_load)
 				if loading_time > 0.45:
-					_offh_battle_callback(max(0.05, loading_time - 0.35), _prewarm_world_behind_loading)
-				_offh_battle_callback(loading_time, _finish_battle_load)
+					_offh_battle_callback(max(0.05, loading_time - 0.35), _close_loading_when_map_is_there)
+				else:
+					_offh_battle_callback(loading_time, _finish_battle_load)
 
 		except Exception:
 			LOG_CURRENT_EXCEPTION()

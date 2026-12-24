@@ -1394,8 +1394,8 @@ def career_settle_battle(vehCD, ammo_left, used_slots):
 	"""Career, right after a battle: the shells fired and the consumables used are gone
 	from the tank. They come back by themselves only where the player has switched on
 	the tank's automatic resupply (the two check boxes of the Service window), and then
-	they are paid for. ammo_left = shells left per shell type in the order the tank
-	carries them, used_slots = consumable slots (0..2) used up.
+	they are paid for. ammo_left = [shell type, shells left, shell type, ...],
+	used_slots = consumable slots (0..2) used up.
 	Returns (credits for ammunition, credits for consumables, diff for the client)."""
 	vehData = _get_vehicle_data()
 	ids = _career_inv_ids([vehCD])
@@ -1406,9 +1406,10 @@ def career_settle_battle(vehCD, ammo_left, used_slots):
 	shells = list(vehData.get('shells', {}).get(vehInvID) or [])
 	ammoCost = 0
 	diff = None
-	for i, left in enumerate(ammo_left):
-		pos = 2 * i + 1
-		if pos >= len(shells) or left is None:
+	leftByType = dict(zip(ammo_left[::2], ammo_left[1::2]))
+	for pos in range(1, len(shells), 2):
+		left = leftByType.get(abs(shells[pos - 1]))
+		if left is None:
 			continue
 		left = max(0, int(left))
 		fired = int(shells[pos] or 0) - left
@@ -1518,7 +1519,8 @@ def career_finish_battle(vehCD, earned):
 	diff = {'cache': {'vehsLock': dict.fromkeys(ids)}}
 	ammoCost = equipCost = 0
 	if earned:
-		career.book_battle(vehCD, earned['xp'], earned['free_xp'], earned['credits'], earned['repair'])
+		career.book_battle(vehCD, earned['xp'], earned['free_xp'], earned['credits'], earned['repair'],
+			gold=earned.get('gold', 0))  # a save from before 2.2.1 has none
 		ammoCost, equipCost, supplies = career_settle_battle(vehCD, earned['ammo_left'], earned['used_slots'])
 		diff = _merge_diff(diff, supplies)
 		diff = _merge_diff(diff, career_train_crew(vehCD, earned['xp']))

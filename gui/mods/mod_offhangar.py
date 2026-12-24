@@ -3109,7 +3109,6 @@ try:
 				# login page after it threw the player back there on every login of a game
 				# session but the first.
 				return
-			connectionManager.offh_logged_out = True  # read by _offh_hangar_iface_check
 			try:
 				from gui import WindowsManager
 				wm = getattr(WindowsManager, 'g_windowsManager', None)
@@ -3119,5 +3118,13 @@ try:
 				pass
 		connectionManager.connect = _cbt_cm_connect
 		connectionManager.disconnect = _cbt_cm_disconnect
+		from gui.WindowsManager import WindowsManager as _WM_login
+		_orig_show_login = _WM_login.showLogin
+		def _cbt_show_login(self):
+			# Every way of logging out ends here; the log out button of the garage does not use
+			# connectionManager. Read by _offh_hangar_iface_check.
+			connectionManager.offh_logged_out = True
+			return _orig_show_login(self)
+		_WM_login.showLogin = _cbt_show_login
 except Exception:
 	pass

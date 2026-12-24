@@ -1,6 +1,6 @@
 {
-  "title": {"en": "El Halluf 1942: Shermans in the desert", "ru": "Эль-Халлуф 1942: «Шерманы» в пустыне"},
-  "description": {"en": "Shermans, Grants and Stuarts against Pz.Kpfw. III and IV. Best played in an M4 Sherman.", "ru": "«Шерманы», «Гранты» и «Стюарты» против Pz.Kpfw. III и IV. Лучше всего на M4 Sherman."},
+  "title": {"en": "El Halluf 1942: Shermans in the desert", "ru": "Эль-Халлуф 1942: «Шерманы» в пустыне", "de": "El Halluf 1942: Shermans in der Wüste"},
+  "description": {"en": "Shermans, Grants and Stuarts against Pz.Kpfw. III and IV. Best played in an M4 Sherman.", "ru": "«Шерманы», «Гранты» и «Стюарты» против Pz.Kpfw. III и IV. Лучше всего на M4 Sherman.", "de": "Shermans, Grants und Stuarts gegen Pz.Kpfw. III und IV. Am besten mit einem M4 Sherman."},
   "map": "29_el_hallouf",
   "gameplay": "ctf",
   "reward_factor": 1.3,

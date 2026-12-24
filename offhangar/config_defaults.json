@@ -101,6 +101,7 @@
   "internal_xray_overlay": false,
   "lan_start_trace": false,
   "language": "ru",
+  "language_override": "",
   "loading_screen_time_seconds": 8.0,
   "lod_level": 1,
   "los_ignore_high_matkinds": false,

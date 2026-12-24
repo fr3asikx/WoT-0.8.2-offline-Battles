@@ -61,7 +61,7 @@ def detect_client_language(force_refresh=False):
 	try:
 		from gui.mods.offhangar._constants import CONFIG_OPTIONS as _CFG
 		user_lang = str(_CFG.get('language_override', '') or '').strip().lower()
-		if user_lang in ('ru', 'en'):
+		if user_lang in ('ru', 'en', 'de'):
 			_DETECTED_LANG_CACHE[0] = user_lang
 			return user_lang
 	except Exception:
@@ -76,8 +76,8 @@ def detect_client_language(force_refresh=False):
 				if code in ('ru', 'be', 'uk', 'kk', 'uz'):
 					_DETECTED_LANG_CACHE[0] = 'ru'
 					return 'ru'
-				_DETECTED_LANG_CACHE[0] = 'en'
-				return 'en'
+				_DETECTED_LANG_CACHE[0] = 'de' if code == 'de' else 'en'
+				return _DETECTED_LANG_CACHE[0]
 	except Exception:
 		pass
 
@@ -225,14 +225,27 @@ CBT_STRINGS = {
 		'adv_advance': u'%(speaker)s: push forward, we have the advantage on this flank!',
 		'adv_cant_pen': u'%(speaker)s: target front armor is too thick — flank around!',
 		'adv_blocked_shot': u'%(speaker)s: clear my line of fire!',
+	},
+	# texts that are missing here are shown in English
+	'de': {
+		'login_hint_new': u'Offline Battles 2.0: Gib oben deinen Spitznamen und ein beliebiges Passwort ein, um ein Profil anzulegen.',
+		'login_hint_existing': u'Offline Battles 2.0: Gib das Passwort für das Profil „%(nick)s“ ein oder wähle einen neuen Spitznamen.',
+		'login_err_empty_nick': u'Bitte gib oben deinen Spitznamen ein (3 bis 24 Zeichen)!',
+		'login_err_bad_nick': u'Der Spitzname muss 3 bis 24 Zeichen lang sein (Buchstaben, Ziffern oder Unterstrich _).',
+		'login_err_empty_pwd': u'Bitte gib ein Passwort ein, um dein Spielerprofil anzulegen oder zu öffnen!',
+		'login_err_wrong_pwd': u'Falsches Passwort für das Profil „%(nick)s“! Gib das Passwort ein, mit dem du es angelegt hast, oder wähle einen anderen Spitznamen.',
+		'profile_created_toast': u'Neues Spielerprofil <b>%(nick)s</b> angelegt und verschlüsselt (ID: %(dbid)d).',
+		'adv_hold': u'%(speaker)s: In Deckung bleiben, der Gegner ist hier in der Überzahl!',
+		'adv_advance': u'%(speaker)s: Vorrücken, wir sind auf dieser Seite im Vorteil!',
+		'adv_cant_pen': u'%(speaker)s: Die Frontpanzerung ist zu dick, greif von der Seite an!',
+		'adv_blocked_shot': u'%(speaker)s: Geh mir aus der Schusslinie!',
 	}
 }
 
 
 def tr(key, **kwargs):
 	lang = detect_client_language()
-	tbl = CBT_STRINGS.get(lang, CBT_STRINGS['ru'])
-	tmpl = tbl.get(key) or CBT_STRINGS['ru'].get(key, unicode(key))
+	tmpl = CBT_STRINGS[lang].get(key) or CBT_STRINGS['en'].get(key, unicode(key))
 	if kwargs:
 		try:
 			return tmpl % kwargs

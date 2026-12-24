@@ -588,8 +588,9 @@ def select_vehicle_variety_pool(candidates, player_tier, max_unique,
 
 
 def build_match_template(pool, team_size, player_candidate, allowed_tiers,
-		rng=None, required_profiles=()):
-	"""Return one tier/class template that both teams can independently fill."""
+		rng=None, required_profiles=(), spgs=None):
+	"""Return one tier/class template that both teams can independently fill.
+	spgs = artillery per team instead of the rolled number (career)."""
 	rng = rng or random
 	team_size = max(1, int(team_size))
 	allowed = tuple(sorted(set(int(value) for value in allowed_tiers)))
@@ -775,6 +776,9 @@ def build_match_template(pool, team_size, player_candidate, allowed_tiers,
 			'mediumTank', 'mediumTank', 'mediumTank', 'mediumTank', 'mediumTank',
 			'AT-SPG', 'AT-SPG', 'lightTank', 'lightTank', 'lightTank')
 
+	if spgs is not None:
+		_target_spgs = min(int(spgs), team_size - 1)
+
 	class_slots = []
 	while len(class_slots) < team_size:
 		for class_tag in regular_classes:
@@ -784,14 +788,14 @@ def build_match_template(pool, team_size, player_candidate, allowed_tiers,
 	has_spg = any(vehicle_match_class(candidate) == 'SPG' for candidate in (usable + list(pool or ())))
 	required_spgs = sum(vehicle_match_class(profile) == 'SPG' for profile in required)
 	_max_spgs_for_match = max(required_spgs, _target_spgs) if has_spg else required_spgs
-	if team_size < 10:
+	if team_size < 10 and spgs is None:
 		_max_spgs_for_match = min(_max_spgs_for_match, 1)
 	# Never overwrite lightTank scout slots at the end of class_slots when inserting SPGs!
 	_spg_inserted = 0
 	for _cs_i in range(len(class_slots)):
 		if _spg_inserted >= _max_spgs_for_match:
 			break
-		if class_slots[_cs_i] != 'lightTank':
+		if class_slots[_cs_i] != 'lightTank' or spgs is not None:
 			class_slots[_cs_i] = 'SPG'
 			_spg_inserted += 1
 	try:
@@ -827,7 +831,8 @@ def build_match_template(pool, team_size, player_candidate, allowed_tiers,
 		if desired_class in class_slots:
 			class_slots.remove(desired_class)
 		elif class_slots:
-			class_slots.pop()
+			# the player's own slot must not cost the team one of its artillery slots
+			class_slots.remove(([tag for tag in class_slots if tag != 'SPG'] or class_slots)[-1])
 
 	for index in range(len(result), team_size):
 		desired_tier = tier_slots.pop() if tier_slots else max_allowed

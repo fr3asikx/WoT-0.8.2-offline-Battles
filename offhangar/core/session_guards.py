@@ -1263,6 +1263,17 @@ class _DummyFlashDialogMember(object):
         return None
 
 
+def _offh_complete_mouse_settings():
+    """The settings window of the garage reads one section per camera and stays empty when
+    preferences.xml, which every game version on the PC shares, holds only some of them."""
+    import Settings
+    prefs = Settings.g_instance.userPrefs
+    for mode in ('arcadeMode', 'sniperMode', 'strategicMode'):
+        path = '%s/%s/camera' % (Settings.KEY_CONTROL_MODE, mode)
+        if prefs[path] is None:
+            prefs.createSection(path)
+
+
 def install_video_mode_and_settings_guard():
     """Hook BigWorld.changeVideoMode, BigWorld.resizeWindow, and SettingsInterface so exiting
     fullscreen mode always restores window borders/buttons and never locks UI on missing popup."""
@@ -1404,6 +1415,10 @@ def install_video_mode_and_settings_guard():
         except Exception:
             pass
 
+        from gui.Scaleform import VoiceChatInterface as _VCI
+        # no voice server offline, so no "Error initializing voice chat" on opening the settings
+        _VCI._VoiceChatInterface.processFailedMessage = lambda self, *args: None
+
         from gui.Scaleform.SettingsInterface import SettingsInterface as _SI
         if not getattr(_SI, '_offh_si_patched', False):
             _orig_pop = getattr(_SI, 'populateUI', None)
@@ -1415,6 +1430,10 @@ def install_video_mode_and_settings_guard():
                         _AS_clean.getSettings('sniper')
                     except Exception:
                         pass
+                    try:
+                        _offh_complete_mouse_settings()
+                    except Exception as _ms_e:
+                        LOG_NOTE('MOUSE_SETTINGS: %s' % (_ms_e,))
                     _orig_pop(self, proxy)
                     try:
                         uh = getattr(self, 'uiHolder', None)
@@ -1709,6 +1728,23 @@ def install_current_vehicle_persistence_hook():
             _CurrentVehicle.setVehicleById = _patched_setVehicleById
             if not hasattr(_CurrentVehicle, 'selectVehicle'):
                 _CurrentVehicle.selectVehicle = _patched_setVehicleById
+
+        # The tank the game picks by itself after a login never passes the setters above.
+        # Unsaved, the next login here shows the tank last used on the other server.
+        _orig_from_server = _CurrentVehicle.getFromServer
+        def _patched_getFromServer(self):
+            request = _orig_from_server(self)
+            def _run(callback):
+                def _done(result):
+                    try:
+                        if self.isPresent():
+                            save_selected_vehicle(self.vehicle.inventoryId)
+                    except Exception:
+                        pass
+                    callback(result)
+                request(callback=_done)
+            return _run
+        _CurrentVehicle.getFromServer = _patched_getFromServer
 
         # Supply saved vehicle ID to stock CurrentVehicle.getFromServer without breaking adisp
         try:
